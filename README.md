@@ -4,7 +4,7 @@ This project implements a **Zigbee Gateway / Coordinator** centered around an ES
 
 ## Key Features
 
-- **Automated Scheduling**: Downloads a `config.json` file from a remote server (a Gitea repository by default, see [Configuration URL](#configuration-url)) over WiFi to define heating schedules for multiple devices.
+- **Automated Scheduling**: Downloads a `config.json` file over WiFi from **Forgejo** (keeps everything local/self-hosted) or **GitHub** (see [Configuration URL](#configuration-url)) to define heating schedules for multiple devices.
 - **Dynamic Slot Matching**: Supports multiple time slots per day. Each slot defines a high-temperature period; outside these slots, valves are set to a fallback low temperature.
 - **Zigbee <-> WiFi Time Sync**: Connects to WiFi initially to synchronize system time via **SNTP** and fetch the latest configuration.
 - **Radio Sharing Optimization**: Automatically shuts down WiFi after synchronization to minimize interference and free up the 2.4GHz radio for the Zigbee stack.
@@ -51,7 +51,7 @@ The firmware downloads the configuration from:
 <BASE_URL>/raw/branch/main/config.json
 ```
 
-This is the **Gitea / Forgejo** raw-file layout, so `BASE_URL` is typically the repository URL, e.g. `https://forgejo.example.com/user/heating-config` or `http://gitea.local:3000/user/heating-config`. Other hosts (GitHub, a plain web server, …) use different paths: adjust the URL suffix in `main/ha_valve_regulator.c` accordingly.
+This is the **Forgejo** raw-file layout (self-hosted, so everything stays in-house/local), e.g. `http://forgejo.local:3000/user/heating-config` or `https://forgejo.example.com/user/heating-config`. For **GitHub** or other hosts, adjust the URL suffix in `main/ha_valve_regulator.c` accordingly.
 
 > **HTTPS note**: HTTPS URLs are verified against the ESP-IDF default CA certificate bundle (`esp_crt_bundle_attach`, e.g. Let's Encrypt / public CAs), after SNTP sets the system clock. Self-signed certificates or custom private CAs are not trusted without embedding their root CA.
 
