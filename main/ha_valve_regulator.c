@@ -15,21 +15,19 @@
 #include "esp_netif.h"
 #include "ha/esp_zigbee_ha_standard.h"
 #include "ha_valve_regulator.h"
-#include "secrets.h"
+#include "app_config.h"
 #include "esp_zigbee_core.h"
 #include "zcl/esp_zigbee_zcl_common.h"
 #include "driver/gpio.h"
 #include "config_loader.h"
+#include <string.h>
 
-
-static const char *TAG = DEVICE_NAME;
+static const char *TAG = "ZIGBEE_COORD";
+static app_config_t s_app_cfg;
 
 // WiFi EventGroup Bits
 #define WIFI_CONNECTED_BIT BIT0
 static EventGroupHandle_t s_wifi_event_group;
-
-// Full JSON config URL
-#define CONFIG_JSON_URL BASE_URL "/raw/branch/main/config.json"
 
 #define BOARD_LED_GPIO CONFIG_VALVE_LED_GPIO
 
@@ -385,7 +383,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     }
 }
 
-static void wifi_init_sta(void) {
+static void wifi_init_sta(const app_config_t *app_cfg) {
     s_wifi_event_group = xEventGroupCreate();
 
     ESP_ERROR_CHECK(esp_netif_init());
@@ -405,14 +403,17 @@ static void wifi_init_sta(void) {
 
     wifi_config_t wifi_config = {
         .sta = {
-            .ssid = WIFI_SSID,
-            .password = WIFI_PASS,
             .threshold.rssi = -127,
             .scan_method = WIFI_FAST_SCAN,
             .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
             .threshold.authmode = WIFI_AUTH_OPEN,
         },
     };
+    memcpy(wifi_config.sta.ssid, app_cfg->wifi_ssid,
+           strnlen(app_cfg->wifi_ssid, sizeof(wifi_config.sta.ssid)));
+    memcpy(wifi_config.sta.password, app_cfg->wifi_pass,
+           strnlen(app_cfg->wifi_pass, sizeof(wifi_config.sta.password)));
+
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
@@ -457,16 +458,12 @@ static void esp_zb_task(void *pvParameters) {
 
 // 6. MAIN
 void app_main(void) {
-    ESP_LOGI(TAG, "=============================================");
-    ESP_LOGI(TAG, " ZIGBEE CHRONOTHERMOSTAT - ESP32-C6");
-    ESP_LOGI(TAG, "=============================================");
-
     // Initialize LED early
     gpio_reset_pin(BOARD_LED_GPIO);
     gpio_set_direction(BOARD_LED_GPIO, GPIO_MODE_OUTPUT);
     gpio_set_level(BOARD_LED_GPIO, 0);
 
-    // PHASE 1: NVS
+    // PHASE 1: NVS & Runtime Config
     ESP_LOGI(TAG, "[1/6] Initializing NVS...");
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -475,66 +472,95 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
-    // PHASE 2: WiFi
-    ESP_LOGI(TAG, "[2/6] Starting WiFi...");
-    wifi_init_sta();
+    app_config_init(&s_app_cfg);
+    TAG = s_app_cfg.device_name;
+    app_config_start_console_task();
 
-    // Wait for IP via EventGroup (max 20s)
-    ESP_LOGI(TAG, "   Waiting for IP...");
-    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-                                           WIFI_CONNECTED_BIT,
-                                           pdFALSE, pdTRUE,
-                                           pdMS_TO_TICKS(20000));
-    if (bits & WIFI_CONNECTED_BIT) {
-        ESP_LOGI(TAG, "   IP obtained. Waiting 1s for DNS...");
-        vTaskDelay(pdMS_TO_TICKS(1000)); // allow DNS to stabilize
+    ESP_LOGI(TAG, "=============================================");
+    ESP_LOGI(TAG, " ZIGBEE CHRONOTHERMOSTAT - ESP32-C6");
+    ESP_LOGI(TAG, "=============================================");
+
+    bool cfg_ok = false;
+    bool time_ok = false;
+
+    if (!s_app_cfg.has_wifi) {
+        ESP_LOGW(TAG, "[2/6] WiFi not configured in NVS or secrets.h.");
+        ESP_LOGW(TAG, "=> Configure WiFi & BASE_URL via the Web Flasher (NVS) or serial console ('CFG SET ...') and reboot.");
     } else {
-        ESP_LOGW(TAG, "   WiFi timeout! Proceeding anyway...");
-    }
+        // PHASE 2: WiFi
+        ESP_LOGI(TAG, "[2/6] Starting WiFi...");
+        wifi_init_sta(&s_app_cfg);
 
-    // PHASE 3: Download JSON config
-    ESP_LOGI(TAG, "[3/6] Downloading JSON config from: %s", CONFIG_JSON_URL);
-    bool cfg_ok = config_load_from_url(CONFIG_JSON_URL);
-    if (cfg_ok) {
-        ESP_LOGI(TAG, "=> Loaded %d devices from JSON", g_device_count);
-    } else {
-        ESP_LOGW(TAG, "=> JSON download failed! Continuing without config.");
-    }
+        // Wait for IP via EventGroup (max 20s)
+        ESP_LOGI(TAG, "   Waiting for IP...");
+        EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
+                                               WIFI_CONNECTED_BIT,
+                                               pdFALSE, pdTRUE,
+                                               pdMS_TO_TICKS(20000));
+        if (bits & WIFI_CONNECTED_BIT) {
+            ESP_LOGI(TAG, "   IP obtained. Waiting 1s for DNS...");
+            vTaskDelay(pdMS_TO_TICKS(1000)); // allow DNS to stabilize
+        } else {
+            ESP_LOGW(TAG, "   WiFi timeout! Proceeding anyway...");
+        }
 
-    // Visual feedback: blink X times (X = devices found in config)
-    if ((bits & WIFI_CONNECTED_BIT) && cfg_ok) {
-        ESP_LOGI(TAG, "=> WiFi & Config OK: Blinking %d times...", g_device_count);
-        blink_led(g_device_count, 150, 150);
-    }
+        // PHASE 3: Download JSON config
+        if (!s_app_cfg.has_base_url) {
+            ESP_LOGW(TAG, "[3/6] BASE_URL not configured! Skipping JSON download.");
+        } else {
+            char config_url[APP_CFG_URL_MAX + 32];
+            snprintf(config_url, sizeof(config_url), "%s/raw/branch/main/config.json",
+                     s_app_cfg.base_url);
+            ESP_LOGI(TAG, "[3/6] Downloading JSON config from: %s", config_url);
+            cfg_ok = config_load_from_url(config_url);
+            if (cfg_ok) {
+                ESP_LOGI(TAG, "=> Loaded %d devices from JSON (%s)", g_device_count, config_url);
+            } else {
+                ESP_LOGW(TAG, "=> JSON download failed (%s)! Continuing without config.", config_url);
+            }
+        }
 
-    // PHASE 4: SNTP
-    ESP_LOGI(TAG, "[4/6] SNTP Synchronization...");
-    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, CONFIG_VALVE_NTP_SERVER);
-    esp_sntp_init();
+        // Visual feedback: blink X times (X = devices found in config)
+        if ((bits & WIFI_CONNECTED_BIT) && cfg_ok) {
+            ESP_LOGI(TAG, "=> WiFi & Config OK: Blinking %d times...", g_device_count);
+            blink_led(g_device_count, 150, 150);
+        }
 
-    time_t now;
-    struct tm timeinfo;
-    int retry = 0;
-    while (retry++ < 30) {
+        // PHASE 4: SNTP
+        ESP_LOGI(TAG, "[4/6] SNTP Synchronization...");
+        esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+        esp_sntp_setservername(0, CONFIG_VALVE_NTP_SERVER);
+        esp_sntp_init();
+
+        time_t now;
+        struct tm timeinfo;
+        int retry = 0;
+        while (retry++ < 30) {
+            time(&now);
+            localtime_r(&now, &timeinfo);
+            if (time_is_valid(&timeinfo)) break;
+            ESP_LOGI(TAG, "   Waiting for SNTP... (%d/30)", retry);
+            vTaskDelay(1000 / portTICK_PERIOD_MS);
+        }
+        setenv("TZ", CONFIG_VALVE_TIMEZONE, 1);
+        tzset();
         time(&now);
         localtime_r(&now, &timeinfo);
-        if (time_is_valid(&timeinfo)) break;
-        ESP_LOGI(TAG, "   Waiting for SNTP... (%d/30)", retry);
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-    }
-    setenv("TZ", CONFIG_VALVE_TIMEZONE, 1);
-    tzset();
-    time(&now);
-    localtime_r(&now, &timeinfo);
-    char tbuf[32];
-    strftime(tbuf, sizeof(tbuf), "%d/%m/%Y %H:%M:%S", &timeinfo);
-    bool time_ok = time_is_valid(&timeinfo);
-    if (time_ok) {
-        ESP_LOGI(TAG, "=> TIME SYNCHRONIZED: %s", tbuf);
-        blink_led(1, 1000, 0); // 1s blink for time sync
-    } else {
-        ESP_LOGW(TAG, "=> SNTP failed. Time: %s", tbuf);
+        char tbuf[32];
+        strftime(tbuf, sizeof(tbuf), "%d/%m/%Y %H:%M:%S", &timeinfo);
+        time_ok = time_is_valid(&timeinfo);
+        if (time_ok) {
+            ESP_LOGI(TAG, "=> TIME SYNCHRONIZED: %s", tbuf);
+            blink_led(1, 1000, 0); // 1s blink for time sync
+        } else {
+            ESP_LOGW(TAG, "=> SNTP failed. Time: %s", tbuf);
+        }
+
+        // PHASE 5: Turn off WiFi completely (free radio for Zigbee)
+        ESP_LOGI(TAG, "[5/6] Turning off WiFi (free radio for Zigbee)...");
+        esp_sntp_stop();
+        esp_wifi_stop();
+        esp_wifi_deinit();
     }
 
     s_degraded = !cfg_ok || !time_ok;
@@ -542,12 +568,6 @@ void app_main(void) {
         ESP_LOGW(TAG, "=> Degraded start: will restart in %d min to retry config/time",
                  CONFIG_VALVE_DEGRADED_RESTART_MINUTES);
     }
-
-    // PHASE 5: Turn off WiFi completely (free radio for Zigbee)
-    ESP_LOGI(TAG, "[5/6] Turning off WiFi (free radio for Zigbee)...");
-    esp_sntp_stop();
-    esp_wifi_stop();
-    esp_wifi_deinit();
 
     // PHASE 6: Start Zigbee
     ESP_LOGI(TAG, "[6/6] Starting Zigbee Coordinator...");

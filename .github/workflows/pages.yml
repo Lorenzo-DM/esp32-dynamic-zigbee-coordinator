@@ -1,0 +1,82 @@
+name: Deploy Web Flasher to GitHub Pages
+
+on:
+  push:
+    branches: [master, develop]
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    name: Build firmware & deploy Pages
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The real secrets.h is gitignored; provide a dummy so the public build compiles.
+      - name: Provide dummy secrets
+        run: cp main/secrets.example main/secrets.h
+
+      - name: Build and merge ESP32-C6 firmware
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: release-v5.3
+          target: esp32c6
+          path: '.'
+          command: |
+            idf.py set-target esp32c6
+            idf.py build
+            cd build
+            esptool.py --chip esp32c6 merge_bin -o ../firmware-esp32c6.bin @flash_args
+
+      - name: Assemble GitHub Pages site
+        run: |
+          mkdir -p _site/firmware
+          cp -R docs/. _site/
+          cp firmware-esp32c6.bin _site/firmware/ha_valve_regulator-esp32c6.bin
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            fw_version="${GITHUB_REF_NAME#v}"
+          else
+            fw_version="${GITHUB_SHA::7}"
+          fi
+          cat > _site/manifest.json <<EOF
+          {
+            "name": "Zigbee Valve Regulator Coordinator (ESP32-C6)",
+            "version": "${fw_version}",
+            "new_install_prompt_erase": true,
+            "builds": [
+              {
+                "chipFamily": "ESP32-C6",
+                "parts": [
+                  { "path": "firmware/ha_valve_regulator-esp32c6.bin", "offset": 0 }
+                ]
+              }
+            ]
+          }
+          EOF
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -29,9 +29,12 @@ The Zigbee libraries (`esp-zboss-lib`, `esp-zigbee-lib` 1.6.x) are downloaded au
 
 ## Software Configuration
 
-### 1. Secrets
+### 1. Secrets & Runtime Configuration
 
-Copy `main/secrets.example` to `main/secrets.h` (it is git-ignored) and fill in:
+You can configure `WIFI_SSID`, `WIFI_PASS`, `BASE_URL`, and `DEVICE_NAME` in two ways (**NVS takes precedence** over `secrets.h`):
+
+1. **At runtime via NVS (recommended for pre-built CI/Release binaries)**: Open the [Web Flasher](docs/) and use **Device Configuration (NVS)** to write settings directly to flash (`0x9000`) over USB, or send `CFG SET ssid=...` / `pass=...` / `url=...` / `name=...` + `CFG REBOOT` over the primary serial console.
+2. **At compile time**: Copy `main/secrets.example` to `main/secrets.h` (git-ignored) and fill in:
 
 | Define        | Description                                                              |
 |---------------|--------------------------------------------------------------------------|
@@ -101,6 +104,21 @@ Limits and validation:
    idf.py build flash monitor
    ```
 
+### Web Flasher & Serial Log Monitor
+
+The [`docs/`](docs/) directory contains a static browser utility (Chrome, Edge, or Opera over HTTPS or `http://localhost`) powered by **ESP Web Tools**, **esptool-js**, and the **Web Serial API**:
+
+- **Flash the hosted CI/Release build**: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) builds and merges the ESP32-C6 firmware and deploys `docs/` + `manifest.json` + the downloadable `.bin` to GitHub Pages on pushes to `master` and on releases (enable *Settings → Pages → Source: GitHub Actions* in your repository).
+- **Configure Wi-Fi & URL (NVS)**: Write `WIFI_SSID`, `WIFI_PASS`, `BASE_URL`, and `DEVICE_NAME` directly to the NVS partition (`0x9000`) via USB flash (without touching `zb_storage` Zigbee pairings) or over the serial console (`CFG SET` / `CFG GET` / `CFG REBOOT`).
+- **Flash a local build**: Select your `build/ha_valve_regulator.bin` (offset `0x10000`), a merged binary (`0x0`), or the 3-part ESP-IDF build (`bootloader.bin`, `partition-table.bin`, `ha_valve_regulator.bin`).
+- **Live Serial Logs**: Connect over USB (`115200` baud), reset the board from the browser, filter by log level (`E`/`W`/`I`/`D`) or text, copy/download `.log` files, and copy newly discovered Zigbee TRV `ieee` addresses with one click.
+
+To run the web page locally:
+```bash
+python3 -m http.server -d docs 8080
+```
+Then open `http://localhost:8080`.
+
 ## Development
 
 - **Tunable settings**: exposed via `idf.py menuconfig` under *Valve Regulator Configuration*
@@ -132,8 +150,10 @@ Limits and validation:
   ```bash
   clang-format --dry-run --Werror main/*.c main/*.h   # except jsmn.h
   ```
-- **CI**: `.github/workflows/ci.yml` runs the firmware build (esp32c6), host tests and
-  the format check on every push and pull request.
+- **CI & Releases**:
+  - `.github/workflows/ci.yml` runs the firmware build (`esp32c6`), uploads the compiled `.bin` files as a `firmware-esp32c6` workflow artifact, and runs host unit tests + `clang-format` on every push and pull request.
+  - `.github/workflows/release.yml` attaches the merged and individual `.bin` files, `manifest.json`, and `SHA256SUMS.txt` to GitHub Releases whenever a `v*` tag or release is published.
+  - `.github/workflows/pages.yml` deploys the Web Flasher with the latest firmware to GitHub Pages.
 
 ## Initialization Sequence
 

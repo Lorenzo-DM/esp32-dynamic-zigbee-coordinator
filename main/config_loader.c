@@ -54,7 +54,7 @@ bool config_load_from_url(const char *url) {
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
-        ESP_LOGE(TAG, "esp_http_client_init failed");
+        ESP_LOGE(TAG, "esp_http_client_init failed for %s", url);
         return false;
     }
 
@@ -63,19 +63,26 @@ bool config_load_from_url(const char *url) {
     esp_http_client_cleanup(client);
 
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HTTP request failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "HTTP(S) request failed for %s: %s", url, esp_err_to_name(err));
         return false;
     }
     if (status != 200) {
-        ESP_LOGE(TAG, "HTTP status %d", status);
+        ESP_LOGE(TAG, "HTTP(S) status %d for %s", status, url);
         return false;
     }
     if (s_http_truncated) {
         // A truncated document is never valid JSON, so don't pretend to parse it
-        ESP_LOGE(TAG, "Config exceeds the %d-byte buffer; increase HTTP_BUF_SIZE.", HTTP_BUF_SIZE);
+        ESP_LOGE(TAG, "Config from %s exceeds the %d-byte buffer; increase HTTP_BUF_SIZE.",
+                 url, HTTP_BUF_SIZE);
         return false;
     }
 
-    ESP_LOGI(TAG, "Received %d bytes. Parsing...", s_http_len);
-    return config_parse_json(s_http_buf, s_http_len);
+    ESP_LOGI(TAG, "Received %d bytes from %s. Parsing...", s_http_len, url);
+    bool parsed = config_parse_json(s_http_buf, s_http_len);
+    if (parsed) {
+        ESP_LOGI(TAG, "Config download & parse OK: %s", url);
+    } else {
+        ESP_LOGE(TAG, "Config parse failed for %s", url);
+    }
+    return parsed;
 }
