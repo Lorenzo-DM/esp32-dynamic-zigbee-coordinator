@@ -41,6 +41,8 @@ jobs:
             esptool.py --chip esp32c6 merge_bin -o ../firmware-esp32c6.bin @flash_args
 
       - name: Assemble GitHub Pages site
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p _site/firmware
           cp -R docs/. _site/
@@ -65,6 +67,135 @@ jobs:
             ]
           }
           EOF
+
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ.get("GH_TOKEN", "")
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          sha_short = os.environ.get("GITHUB_SHA", "")[:7]
+          today = datetime.date.today().isoformat()
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "esp32-dynamic-zigbee-coordinator-pages",
+          }
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          versions = []
+          seen_tags = set()
+
+          # Fetch up to 10 published GitHub Releases and mirror merged binaries same-origin
+          try:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases?per_page=10",
+                  headers=headers,
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  releases = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              print(f"Warning: could not fetch GitHub releases: {exc}")
+              releases = []
+
+          for rel in releases:
+              if rel.get("draft"):
+                  continue
+              tag = rel.get("tag_name") or ""
+              if not tag or not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+                  continue
+              assets = rel.get("assets") or []
+              merged = next(
+                  (
+                      a for a in assets
+                      if a.get("name") in (
+                          "ha_valve_regulator-esp32c6-merged.bin",
+                          "ha_valve_regulator-esp32c6.bin",
+                      )
+                  ),
+                  None,
+              )
+              if not merged:
+                  continue
+
+              rel_dir = os.path.join("_site", "firmware", tag)
+              os.makedirs(rel_dir, exist_ok=True)
+              bin_path = os.path.join(rel_dir, "firmware.bin")
+
+              try:
+                  dl_headers = {
+                      "Accept": "application/octet-stream",
+                      "User-Agent": headers["User-Agent"],
+                  }
+                  if token:
+                      dl_headers["Authorization"] = f"Bearer {token}"
+                  dl_req = urllib.request.Request(merged["url"], headers=dl_headers)
+                  with urllib.request.urlopen(dl_req, timeout=60) as dl_resp:
+                      with open(bin_path, "wb") as out:
+                          out.write(dl_resp.read())
+              except Exception as exc:
+                  print(f"Warning: failed to download asset for {tag}: {exc}")
+                  continue
+
+              manifest = {
+                  "name": "Zigbee Valve Regulator Coordinator (ESP32-C6)",
+                  "version": tag.lstrip("v"),
+                  "new_install_prompt_erase": True,
+                  "builds": [
+                      {
+                          "chipFamily": "ESP32-C6",
+                          "parts": [{"path": "firmware.bin", "offset": 0}],
+                      }
+                  ],
+              }
+              with open(os.path.join(rel_dir, "manifest.json"), "w", encoding="utf-8") as mf:
+                  json.dump(manifest, mf, indent=2)
+
+              pub_date = (rel.get("published_at") or rel.get("created_at") or "")[:10]
+              is_prerelease = bool(rel.get("prerelease"))
+              versions.append({
+                  "id": tag,
+                  "label": f"{tag} (Pre-release)" if is_prerelease else tag,
+                  "channel": "dev" if is_prerelease else "release",
+                  "date": pub_date,
+                  "manifest": f"firmware/{tag}/manifest.json",
+                  "binary": f"firmware/{tag}/firmware.bin",
+                  "releaseUrl": rel.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag}",
+              })
+              seen_tags.add(tag)
+
+          # Include current CI build (either the tagged release if not yet mirrored, or latest branch dev build)
+          if ref_type == "tag" and ref_name not in seen_tags:
+              versions.insert(0, {
+                  "id": ref_name,
+                  "label": ref_name,
+                  "channel": "release",
+                  "date": today,
+                  "manifest": "manifest.json",
+                  "binary": "firmware/ha_valve_regulator-esp32c6.bin",
+                  "releaseUrl": f"https://github.com/{repo}/releases/tag/{ref_name}",
+              })
+          elif ref_type != "tag":
+              versions.append({
+                  "id": f"dev-{sha_short}",
+                  "label": f"Development ({ref_name} @ {sha_short})",
+                  "channel": "dev",
+                  "date": today,
+                  "manifest": "manifest.json",
+                  "binary": "firmware/ha_valve_regulator-esp32c6.bin",
+                  "releaseUrl": f"https://github.com/{repo}/commit/{os.environ.get('GITHUB_SHA', '')}",
+              })
+
+          with open("_site/versions.json", "w", encoding="utf-8") as vf:
+              json.dump({"versions": versions}, vf, indent=2)
+          print(f"Generated _site/versions.json with {len(versions)} version(s).")
+          PY
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -7,6 +7,11 @@ const ESP_LOG_RE = /^([EWIDV])\s+\(\d+\)\s+/;
 const UNKNOWN_IEEE_RE = /Update 'ieee' in config with:\s*"([0-9a-fA-F]{16})"/;
 const ANNOUNCED_IEEE_RE = /Device announced:\s*(0x[0-9a-fA-F]+)\s*\(IEEE:\s*([0-9a-fA-F]{16})\)/;
 
+// Conditional Popover API polyfill for older browsers
+if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
+  import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
+}
+
 // ── Theme Toggle (synced with <meta name="color-scheme">) ─────────────────
 const themeMeta = document.querySelector('meta[name="color-scheme"]');
 const themeToggleBtn = document.getElementById("theme-toggle");
@@ -45,6 +50,72 @@ window.addEventListener("storage", (event) => {
   }
 });
 
+// ── Accessible Workspace Tabs ─────────────────────────────────────────────
+const tabButtons = Array.from(document.querySelectorAll('[role="tab"]'));
+const tabPanels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
+
+function selectTab(targetTab, { focus = false } = {}) {
+  if (!targetTab) return;
+  const panelId = targetTab.dataset.panel;
+
+  for (const tab of tabButtons) {
+    const isSelected = tab === targetTab;
+    tab.setAttribute("aria-selected", String(isSelected));
+    tab.tabIndex = isSelected ? 0 : -1;
+  }
+
+  for (const panel of tabPanels) {
+    const isMatch = panel.id === panelId;
+    panel.hidden = isMatch ? false : "until-found";
+  }
+
+  targetTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (focus) {
+    targetTab.focus();
+  }
+}
+
+for (const tab of tabButtons) {
+  tab.addEventListener("click", () => selectTab(tab));
+
+  tab.addEventListener("keydown", (event) => {
+    const idx = tabButtons.indexOf(tab);
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") {
+      nextIdx = (idx + 1) % tabButtons.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+    } else if (event.key === "Home") {
+      nextIdx = 0;
+    } else if (event.key === "End") {
+      nextIdx = tabButtons.length - 1;
+    }
+    if (nextIdx !== -1) {
+      event.preventDefault();
+      selectTab(tabButtons[nextIdx], { focus: true });
+    }
+  });
+}
+
+for (const panel of tabPanels) {
+  panel.addEventListener("beforematch", () => {
+    const matchingTab = tabButtons.find((t) => t.dataset.panel === panel.id);
+    if (matchingTab) {
+      selectTab(matchingTab);
+    }
+  });
+}
+
+for (const btn of document.querySelectorAll("[data-goto-tab]")) {
+  btn.addEventListener("click", () => {
+    const tab = document.getElementById(btn.dataset.gotoTab);
+    if (tab) {
+      selectTab(tab, { focus: true });
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  });
+}
+
 // ── Web Serial Support Check ──────────────────────────────────────────────
 const browserWarning = document.getElementById("browser-warning");
 const browserWarningText = document.getElementById("browser-warning-text");
@@ -58,45 +129,156 @@ if (!serialSupported) {
   }
 }
 
-// ── Hosted Manifest Probe (ESP Web Tools) ─────────────────────────────────
+// ── Firmware Version Selector & Hosted Manifest Loader ────────────────────
+const versionSelect = document.getElementById("version-select");
+const versionChannelEl = document.getElementById("version-channel");
+const versionMetaEl = document.getElementById("version-meta");
+const versionDateEl = document.getElementById("version-date");
+const versionNotesLink = document.getElementById("version-notes-link");
 const hostedStatusEl = document.getElementById("hosted-build-status");
+const hostedEmptyActions = document.getElementById("hosted-empty-actions");
+const openLocalFlashBtn = document.getElementById("open-local-flash-btn");
+const localFlashDetails = document.getElementById("local-flash-details");
 const hostedInstallWrap = document.getElementById("hosted-install-wrap");
+const espInstallBtn = document.getElementById("esp-install-btn");
 const hostedDownloadLink = document.getElementById("hosted-download-link");
 
-async function checkHostedManifest() {
-  try {
-    const response = await fetch("./manifest.json", { cache: "no-store" });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-    const manifest = await response.json();
-    if (!manifest || !Array.isArray(manifest.builds) || manifest.builds.length === 0) {
-      throw new Error("Invalid manifest");
-    }
-    const firstPart = manifest.builds[0]?.parts?.[0]?.path;
-    if (firstPart) {
-      hostedDownloadLink.href = `./${firstPart}`;
-      hostedDownloadLink.hidden = false;
-    } else {
-      hostedDownloadLink.hidden = true;
-    }
-    const version = manifest.version ? `v${manifest.version}` : "latest CI build";
-    hostedStatusEl.textContent = `Ready to flash (${version}, ESP32-C6).`;
-    hostedInstallWrap.hidden = false;
-  } catch {
-    hostedStatusEl.textContent =
-      "No hosted CI firmware binary found here yet. Use GitHub Pages CI or flash a local .bin below.";
-    hostedInstallWrap.hidden = true;
+let availableVersions = [];
+
+function normalizeRelativeUrl(path) {
+  if (!path) return "";
+  if (/^https?:\/\//i.test(path) || path.startsWith("./") || path.startsWith("/")) {
+    return path;
   }
+  return `./${path}`;
 }
 
-checkHostedManifest();
+function applySelectedVersion(index) {
+  const entry = availableVersions[index];
+  if (!entry) return;
+
+  espInstallBtn.setAttribute("manifest", normalizeRelativeUrl(entry.manifest));
+
+  if (entry.binary) {
+    hostedDownloadLink.href = normalizeRelativeUrl(entry.binary);
+    hostedDownloadLink.hidden = false;
+  } else {
+    hostedDownloadLink.hidden = true;
+  }
+
+  if (entry.channel) {
+    versionChannelEl.textContent = entry.channel === "release" ? "Release" : "Dev build";
+    versionChannelEl.dataset.channel = entry.channel;
+    versionChannelEl.hidden = false;
+  } else {
+    versionChannelEl.hidden = true;
+  }
+
+  const hasDate = Boolean(entry.date);
+  const hasNotes = Boolean(entry.releaseUrl);
+  versionDateEl.textContent = hasDate ? `Built ${entry.date}` : "";
+  versionNotesLink.hidden = !hasNotes;
+  if (hasNotes) {
+    versionNotesLink.href = entry.releaseUrl;
+  }
+  versionMetaEl.hidden = !hasDate && !hasNotes;
+}
+
+versionSelect.addEventListener("change", () => {
+  const idx = Number.parseInt(versionSelect.value, 10);
+  if (!Number.isNaN(idx)) {
+    applySelectedVersion(idx);
+  }
+});
+
+openLocalFlashBtn.addEventListener("click", () => {
+  localFlashDetails.open = true;
+  localFlashDetails.scrollIntoView({ behavior: "smooth", block: "nearest" });
+});
+
+async function loadHostedVersions() {
+  // 1. Try multi-version catalog generated by GitHub Pages CI
+  try {
+    const res = await fetch("./versions.json", { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && Array.isArray(data.versions) && data.versions.length > 0) {
+        availableVersions = data.versions;
+      }
+    }
+  } catch {
+    // Fall through to manifest.json
+  }
+
+  // 2. Fallback: single manifest.json
+  if (availableVersions.length === 0) {
+    try {
+      const res = await fetch("./manifest.json", { cache: "no-store" });
+      if (res.ok) {
+        const manifest = await res.json();
+        if (manifest && Array.isArray(manifest.builds) && manifest.builds.length > 0) {
+          const firstPart = manifest.builds[0]?.parts?.[0]?.path || "";
+          const ver = manifest.version || "latest";
+          const isRelease = /^\d+\.\d+/.test(ver);
+          availableVersions = [
+            {
+              id: ver,
+              label: isRelease ? `v${ver}` : `CI Build (${ver})`,
+              channel: isRelease ? "release" : "dev",
+              date: "",
+              manifest: "./manifest.json",
+              binary: firstPart,
+              releaseUrl: "",
+            },
+          ];
+        }
+      }
+    } catch {
+      // No hosted build available
+    }
+  }
+
+  if (availableVersions.length > 0) {
+    versionSelect.replaceChildren();
+    availableVersions.forEach((ver, idx) => {
+      const opt = document.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = ver.label || ver.id;
+      versionSelect.appendChild(opt);
+    });
+    versionSelect.disabled = false;
+    hostedStatusEl.hidden = true;
+    hostedEmptyActions.hidden = true;
+    hostedInstallWrap.hidden = false;
+    applySelectedVersion(0);
+    return;
+  }
+
+  // 3. No hosted binaries found (e.g. local docs/ preview)
+  versionSelect.replaceChildren();
+  const emptyOpt = document.createElement("option");
+  emptyOpt.value = "";
+  emptyOpt.textContent = "No hosted firmware builds found";
+  versionSelect.appendChild(emptyOpt);
+  versionSelect.disabled = true;
+  versionChannelEl.hidden = true;
+  versionMetaEl.hidden = true;
+  hostedInstallWrap.hidden = true;
+  hostedStatusEl.textContent =
+    "Hosted firmware binaries are published by GitHub Pages CI. To flash a local build now, open the advanced local flasher below.";
+  hostedStatusEl.hidden = false;
+  hostedEmptyActions.hidden = false;
+}
+
+loadHostedVersions();
 
 // ── Serial Log Monitor ────────────────────────────────────────────────────
 const serialConnectBtn = document.getElementById("serial-connect-btn");
 const serialResetBtn = document.getElementById("serial-reset-btn");
 const serialBaudSelect = document.getElementById("serial-baud");
 const serialStatusPill = document.getElementById("serial-status-pill");
+const tabSerialDot = document.getElementById("tab-serial-dot");
+const logBaudSummary = document.getElementById("log-baud-summary");
 
 const logSearchInput = document.getElementById("log-search");
 const levelCheckboxes = Array.from(document.querySelectorAll('input[name="level"]'));
@@ -128,10 +310,15 @@ if (!serialSupported) {
   serialConnectBtn.disabled = true;
 }
 
+serialBaudSelect.addEventListener("change", () => {
+  logBaudSummary.textContent = `${serialBaudSelect.value} 8N1`;
+});
+
 function setSerialStatus(state, text) {
   serialStatusPill.className = `status-pill status-${state}`;
   serialStatusPill.textContent = text;
   const isConnected = state === "connected";
+  tabSerialDot.hidden = !isConnected;
   const sendBtn = document.getElementById("nvs-serial-send-btn");
   const getBtn = document.getElementById("nvs-serial-get-btn");
   if (sendBtn) sendBtn.disabled = !isConnected;
@@ -172,7 +359,7 @@ function createLogLineElement(entry, showTimestamps) {
 
   if (showTimestamps) {
     const ts = document.createElement("span");
-    ts.className = "log-ts";
+    ts.className = "log-ts tabular";
     ts.textContent = entry.ts;
     row.appendChild(ts);
   }
@@ -329,7 +516,7 @@ async function disconnectSerial() {
   logState.isDisconnecting = true;
   serialConnectBtn.disabled = true;
   serialResetBtn.disabled = true;
-  setSerialStatus("busy", "Disconnecting...");
+  setSerialStatus("busy", "Disconnecting…");
 
   try {
     if (logState.reader) {
@@ -344,7 +531,7 @@ async function disconnectSerial() {
   } finally {
     logState.port = null;
     logState.isDisconnecting = false;
-    serialConnectBtn.textContent = "Connect Serial";
+    serialConnectBtn.textContent = "Connect";
     serialConnectBtn.disabled = !serialSupported;
     serialBaudSelect.disabled = false;
     setSerialStatus("disconnected", "Disconnected");
@@ -358,7 +545,7 @@ async function connectSerial() {
     const port = await navigator.serial.requestPort();
     const baudRate = Number(serialBaudSelect.value) || 115200;
 
-    setSerialStatus("busy", "Connecting...");
+    setSerialStatus("busy", "Connecting…");
     serialConnectBtn.disabled = true;
 
     await port.open({ baudRate });
@@ -367,7 +554,8 @@ async function connectSerial() {
     serialConnectBtn.disabled = false;
     serialResetBtn.disabled = false;
     serialBaudSelect.disabled = true;
-    setSerialStatus("connected", `Connected (${baudRate})`);
+    logBaudSummary.textContent = `${baudRate} 8N1`;
+    setSerialStatus("connected", "Connected");
 
     const decoder = new TextDecoderStream();
     logState.readableClosed = port.readable.pipeTo(decoder.writable);
@@ -400,7 +588,7 @@ async function connectSerial() {
       await disconnectSerial();
     } else if (!logState.port) {
       serialConnectBtn.disabled = !serialSupported;
-      serialConnectBtn.textContent = "Connect Serial";
+      serialConnectBtn.textContent = "Connect";
       setSerialStatus("disconnected", "Disconnected");
     }
   }
@@ -620,9 +808,9 @@ async function flashImagesWithEsptool({
     await disconnectSerial();
   }
 
-  onStatus?.("Loading esptool-js...");
+  onStatus?.("Loading esptool-js…");
   const { Transport, ESPLoader } = await import(ESPTOOL_BUNDLE_URL);
-  onStatus?.("Select serial port...");
+  onStatus?.("Select serial port…");
 
   const device = await navigator.serial.requestPort();
   const transport = new Transport(device, false);
@@ -643,7 +831,7 @@ async function flashImagesWithEsptool({
       },
     });
 
-    onStatus?.("Connecting to bootloader...");
+    onStatus?.("Connecting to bootloader…");
     const chip = await esploader.main();
     onConsole?.(`\nDetected chip: ${chip}\n`);
 
@@ -653,7 +841,7 @@ async function flashImagesWithEsptool({
       completedBefore[i] = completedBefore[i - 1] + parts[i - 1].data.length;
     }
 
-    onStatus?.(`Flashing ${parts.length} image(s)...`);
+    onStatus?.(`Flashing ${parts.length} image(s)…`);
     await esploader.writeFlash({
       fileArray: parts.map((p) => ({ address: p.address, data: p.data })),
       flashSize: "keep",
@@ -670,7 +858,7 @@ async function flashImagesWithEsptool({
     });
 
     onProgress?.(100, "done", totalBytes, totalBytes);
-    onStatus?.("Resetting ESP32-C6...");
+    onStatus?.("Resetting ESP32-C6…");
     await esploader.after("hard_reset");
   } finally {
     await transport.disconnect().catch(() => {});
@@ -719,7 +907,7 @@ flashForm.addEventListener("submit", async (event) => {
       onConsole: appendFlashConsole,
     });
 
-    flashStatusText.textContent = "Flash complete! You can now connect the Serial Log Monitor.";
+    flashStatusText.textContent = "Flash complete. Open Serial Logs or Configure to continue.";
     appendFlashConsole("\nDone! Hard reset triggered.\n");
   } catch (err) {
     if (err && err.name === "NotFoundError") {
@@ -797,7 +985,7 @@ function collectAndValidateAppConfig() {
   }
   if (!baseUrl || !/^https?:\/\/.+/i.test(baseUrl)) {
     cfgUrlInput.focus();
-    throw new Error("Enter a valid Base URL starting with http:// (or https://).");
+    throw new Error("Enter a valid Base URL starting with http:// or https://.");
   }
   if (utf8.encode(baseUrl).length > 191) {
     cfgUrlInput.focus();
@@ -844,7 +1032,7 @@ nvsForm.addEventListener("submit", async (event) => {
         }
       },
     });
-    setNvsStatus("Config saved to NVS (0x9000) and ESP32-C6 reset. Connect Serial Monitor to verify.");
+    setNvsStatus("Config saved to NVS (0x9000) and ESP32-C6 reset. Open Serial Logs to verify.");
   } catch (err) {
     if (err && err.name === "NotFoundError") {
       setNvsStatus("Port selection cancelled.");
@@ -898,7 +1086,7 @@ nvsSerialSendBtn.addEventListener("click", async () => {
       `CFG SET name=${cfg.deviceName}`,
       "CFG REBOOT",
     ]);
-    setNvsStatus("Sent CFG SET commands and rebooted ESP32-C6 (check Serial Log Monitor).");
+    setNvsStatus("Sent CFG SET commands and rebooted ESP32-C6. Check Serial Logs.");
   } catch (err) {
     showNvsError(err?.message || String(err));
   }
@@ -908,7 +1096,7 @@ nvsSerialGetBtn.addEventListener("click", async () => {
   clearNvsError();
   try {
     await writeSerialLines(["CFG GET"]);
-    setNvsStatus("Requested active config (CFG GET); check Serial Log Monitor.");
+    setNvsStatus("Requested active config (CFG GET). Check Serial Logs.");
   } catch (err) {
     showNvsError(err?.message || String(err));
   }
