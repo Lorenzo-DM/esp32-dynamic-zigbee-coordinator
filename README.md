@@ -51,9 +51,9 @@ The firmware downloads the configuration from:
 <BASE_URL>/raw/branch/main/config.json
 ```
 
-This is the **Gitea** raw-file layout, so `BASE_URL` is typically the repository URL, e.g. `http://gitea.local:3000/user/heating-config`. Other hosts (GitHub, a plain web server, …) use different paths: adjust `CONFIG_JSON_URL` in `main/ha_valve_regulator.c` accordingly.
+This is the **Gitea / Forgejo** raw-file layout, so `BASE_URL` is typically the repository URL, e.g. `https://forgejo.example.com/user/heating-config` or `http://gitea.local:3000/user/heating-config`. Other hosts (GitHub, a plain web server, …) use different paths: adjust the URL suffix in `main/ha_valve_regulator.c` accordingly.
 
-> **HTTPS note**: server certificates are not verified (no CA bundle or certificate is configured), so with the default ESP-IDF settings HTTPS URLs fail and only **plain HTTP** works. Host the configuration on a trusted local network.
+> **HTTPS note**: HTTPS URLs are verified against the ESP-IDF default CA certificate bundle (`esp_crt_bundle_attach`, e.g. Let's Encrypt / public CAs), after SNTP sets the system clock. Self-signed certificates or custom private CAs are not trusted without embedding their root CA.
 
 ### 2. JSON Configuration Format
 
@@ -157,10 +157,10 @@ Then open `http://localhost:8080`.
 
 ## Initialization Sequence
 
-1. **NVS Init**: Prepares internal storage.
+1. **NVS Init**: Prepares internal storage and loads runtime settings.
 2. **WiFi Connect**: Connects to the configured SSID (waits up to 20 s).
-3. **HTTP Download**: Fetches the TRV configuration JSON.
-4. **SNTP Sync**: Synchronizes the internal clock with network time (waits up to 30 s).
+3. **SNTP Sync**: Synchronizes the internal clock with network time (waits up to 30 s) so TLS certificate validation has a valid date.
+4. **HTTP(S) Download**: Fetches the TRV configuration JSON.
 5. **WiFi Shutdown**: De-initializes WiFi components to optimize Zigbee performance.
 6. **Zigbee Start**: Initializes the Zigbee Coordinator (forming a new network on first boot) and opens the network for pairing.
 

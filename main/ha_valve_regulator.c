@@ -504,30 +504,8 @@ void app_main(void) {
             ESP_LOGW(TAG, "   WiFi timeout! Proceeding anyway...");
         }
 
-        // PHASE 3: Download JSON config
-        if (!s_app_cfg.has_base_url) {
-            ESP_LOGW(TAG, "[3/6] BASE_URL not configured! Skipping JSON download.");
-        } else {
-            char config_url[APP_CFG_URL_MAX + 32];
-            snprintf(config_url, sizeof(config_url), "%s/raw/branch/main/config.json",
-                     s_app_cfg.base_url);
-            ESP_LOGI(TAG, "[3/6] Downloading JSON config from: %s", config_url);
-            cfg_ok = config_load_from_url(config_url);
-            if (cfg_ok) {
-                ESP_LOGI(TAG, "=> Loaded %d devices from JSON (%s)", g_device_count, config_url);
-            } else {
-                ESP_LOGW(TAG, "=> JSON download failed (%s)! Continuing without config.", config_url);
-            }
-        }
-
-        // Visual feedback: blink X times (X = devices found in config)
-        if ((bits & WIFI_CONNECTED_BIT) && cfg_ok) {
-            ESP_LOGI(TAG, "=> WiFi & Config OK: Blinking %d times...", g_device_count);
-            blink_led(g_device_count, 150, 150);
-        }
-
-        // PHASE 4: SNTP
-        ESP_LOGI(TAG, "[4/6] SNTP Synchronization...");
+        // PHASE 3: SNTP (sync time first so TLS certificate validity checks work)
+        ESP_LOGI(TAG, "[3/6] SNTP Synchronization...");
         esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
         esp_sntp_setservername(0, CONFIG_VALVE_NTP_SERVER);
         esp_sntp_init();
@@ -554,6 +532,28 @@ void app_main(void) {
             blink_led(1, 1000, 0); // 1s blink for time sync
         } else {
             ESP_LOGW(TAG, "=> SNTP failed. Time: %s", tbuf);
+        }
+
+        // PHASE 4: Download JSON config
+        if (!s_app_cfg.has_base_url) {
+            ESP_LOGW(TAG, "[4/6] BASE_URL not configured! Skipping JSON download.");
+        } else {
+            char config_url[APP_CFG_URL_MAX + 32];
+            snprintf(config_url, sizeof(config_url), "%s/raw/branch/main/config.json",
+                     s_app_cfg.base_url);
+            ESP_LOGI(TAG, "[4/6] Downloading JSON config from: %s", config_url);
+            cfg_ok = config_load_from_url(config_url);
+            if (cfg_ok) {
+                ESP_LOGI(TAG, "=> Loaded %d devices from JSON (%s)", g_device_count, config_url);
+            } else {
+                ESP_LOGW(TAG, "=> JSON download failed (%s)! Continuing without config.", config_url);
+            }
+        }
+
+        // Visual feedback: blink X times (X = devices found in config)
+        if ((bits & WIFI_CONNECTED_BIT) && cfg_ok) {
+            ESP_LOGI(TAG, "=> WiFi & Config OK: Blinking %d times...", g_device_count);
+            blink_led(g_device_count, 150, 150);
         }
 
         // PHASE 5: Turn off WiFi completely (free radio for Zigbee)
