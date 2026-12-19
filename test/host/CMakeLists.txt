@@ -21,3 +21,15 @@ target_compile_definitions(test_config_parser PRIVATE HOST_TEST)
 target_compile_options(test_config_parser PRIVATE -Wall -Wextra)
 
 add_test(NAME config_parser COMMAND test_config_parser)
+
+add_executable(test_uart_proto
+    test_uart_proto.c
+    ${COMMON_DIR}/uart_proto.c
+    ${COMMON_DIR}/config_parser.c
+)
+
+target_include_directories(test_uart_proto PRIVATE ${COMMON_DIR}/include)
+target_compile_definitions(test_uart_proto PRIVATE HOST_TEST)
+target_compile_options(test_uart_proto PRIVATE -Wall -Wextra)
+
+add_test(NAME uart_proto COMMAND test_uart_proto)
