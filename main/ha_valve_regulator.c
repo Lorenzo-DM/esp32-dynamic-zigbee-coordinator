@@ -845,9 +845,12 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
         case ESP_ZB_CORE_CMD_WRITE_ATTR_RESP_CB_ID: {
             const esp_zb_zcl_cmd_write_attr_resp_message_t *resp =
                 (const esp_zb_zcl_cmd_write_attr_resp_message_t *)message;
+            uint16_t src_addr = (resp->info.src_address.addr_type == ESP_ZB_ZCL_ADDR_TYPE_SHORT)
+                                    ? resp->info.src_address.u.short_addr
+                                    : 0xFFFF;
             if (resp->info.status != ESP_ZB_ZCL_STATUS_SUCCESS) {
                 ESP_LOGW(TAG, "=> Write attr response from 0x%04x cluster=0x%04x failed: status=0x%02x",
-                         (unsigned int)resp->info.src_address.u.short_addr,
+                         (unsigned int)src_addr,
                          (unsigned int)resp->info.cluster,
                          (unsigned int)resp->info.status);
                 break;
@@ -858,13 +861,13 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
                     all_ok = false;
                     ESP_LOGW(TAG, "=> Write attr 0x%04x rejected by 0x%04x: status=0x%02x",
                              (unsigned int)v->attribute_id,
-                             (unsigned int)resp->info.src_address.u.short_addr,
+                             (unsigned int)src_addr,
                              (unsigned int)v->status);
                 }
             }
             if (all_ok) {
                 ESP_LOGI(TAG, "=> Write attr ACK from 0x%04x (cluster=0x%04x)",
-                         (unsigned int)resp->info.src_address.u.short_addr,
+                         (unsigned int)src_addr,
                          (unsigned int)resp->info.cluster);
             }
             break;
@@ -873,9 +876,12 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
         case ESP_ZB_CORE_CMD_DEFAULT_RESP_CB_ID: {
             const esp_zb_zcl_cmd_default_resp_message_t *resp =
                 (const esp_zb_zcl_cmd_default_resp_message_t *)message;
+            uint16_t src_addr = (resp->info.src_address.addr_type == ESP_ZB_ZCL_ADDR_TYPE_SHORT)
+                                    ? resp->info.src_address.u.short_addr
+                                    : 0xFFFF;
             if (resp->status_code != ESP_ZB_ZCL_STATUS_SUCCESS) {
                 ESP_LOGW(TAG, "=> Default resp error from 0x%04x cluster=0x%04x cmd=0x%02x status=0x%02x",
-                         (unsigned int)resp->info.src_address.u.short_addr,
+                         (unsigned int)src_addr,
                          (unsigned int)resp->info.cluster,
                          (unsigned int)resp->resp_to_cmd,
                          (unsigned int)resp->status_code);
@@ -1252,6 +1258,7 @@ void app_main(void) {
         }
 
         // PHASE 4: Download JSON config (HTTPS validated against the CA bundle)
+        int loaded_devices = 0;
         if (!s_app_cfg.has_base_url) {
             ESP_LOGW(TAG, "[4/6] BASE_URL not configured! Skipping JSON download.");
         } else {
@@ -1263,8 +1270,9 @@ void app_main(void) {
             if (cfg_ok) {
                 xSemaphoreTake(s_state_mutex, portMAX_DELAY);
                 s_has_config = true;
+                loaded_devices = g_device_count;
                 xSemaphoreGive(s_state_mutex);
-                ESP_LOGI(TAG, "=> Loaded %d devices from JSON (%s)", g_device_count, config_url);
+                ESP_LOGI(TAG, "=> Loaded %d devices from JSON (%s)", loaded_devices, config_url);
             } else {
                 ESP_LOGW(TAG, "=> JSON download failed (%s)! Continuing without config.", config_url);
             }
@@ -1272,8 +1280,8 @@ void app_main(void) {
 
         // Visual feedback: blink X times (X = devices found in config)
         if ((bits & WIFI_CONNECTED_BIT) && cfg_ok) {
-            ESP_LOGI(TAG, "=> WiFi & Config OK: Blinking %d times...", g_device_count);
-            blink_led(g_device_count, 150, 150);
+            ESP_LOGI(TAG, "=> WiFi & Config OK: Blinking %d times...", loaded_devices);
+            blink_led(loaded_devices, 150, 150);
         }
 
         // PHASE 5: Turn off WiFi completely (free radio for Zigbee)

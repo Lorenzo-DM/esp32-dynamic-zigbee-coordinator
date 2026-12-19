@@ -42,7 +42,9 @@ static bool is_placeholder_or_empty(const char *s, const char *placeholder) {
 }
 
 static void copy_trimmed_url(char *dst, size_t dst_size, const char *src) {
-    snprintf(dst, dst_size, "%s", src ? src : "");
+    if (dst != src) {
+        snprintf(dst, dst_size, "%s", src ? src : "");
+    }
     size_t len = strlen(dst);
     while (len > 0 && dst[len - 1] == '/') {
         dst[--len] = '\0';
@@ -154,11 +156,19 @@ static void handle_cfg_line(char *line) {
         ESP_LOGI(TAG, "CFG OK: committed");
     } else if (strcmp(cmd, "CLEAR") == 0) {
         nvs_handle_t handle;
-        if (nvs_open(APP_CFG_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
-            nvs_erase_all(handle);
-            nvs_commit(handle);
+        esp_err_t err = nvs_open(APP_CFG_NVS_NAMESPACE, NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
+            err = nvs_erase_all(handle);
+            if (err == ESP_OK) {
+                err = nvs_commit(handle);
+            }
             nvs_close(handle);
+        }
+        if (err == ESP_OK) {
+            memset(&s_active_cfg, 0, sizeof(s_active_cfg));
             ESP_LOGI(TAG, "CFG OK: NVS cleared");
+        } else {
+            ESP_LOGE(TAG, "CFG ERR: %s", esp_err_to_name(err));
         }
     } else if (strcmp(cmd, "REBOOT") == 0) {
         ESP_LOGI(TAG, "CFG OK: rebooting...");
