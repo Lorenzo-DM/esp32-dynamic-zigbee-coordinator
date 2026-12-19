@@ -22,8 +22,10 @@
 #include "zcl/esp_zigbee_zcl_common.h"
 #include "driver/gpio.h"
 #include "config_loader.h"
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 
 static const char *TAG = DEVICE_NAME;
 
@@ -35,6 +37,9 @@ static EventGroupHandle_t s_wifi_event_group;
 #define CONFIG_JSON_URL BASE_URL "/raw/branch/main/config.json"
 
 #define BOARD_LED_GPIO CONFIG_VALVE_LED_GPIO
+
+// Minimum accepted UTC epoch: 2024-01-01T00:00:00Z
+#define MIN_VALID_EPOCH 1704067200LL
 
 // Lock order rule: NEVER acquire esp_zb_lock while holding s_state_mutex, and
 // never invoke s_hooks callbacks while holding s_state_mutex.
@@ -65,17 +70,14 @@ static int16_t s_local_temp[MAX_DEVICES];
 static unknown_device_entry_t s_unknown_devices[UART_PROTO_MAX_UNKNOWN];
 static int s_unknown_count = 0;
 
-// Coordinator runtime state (protected by s_state_mutex).
+// Coordinator runtime state (all protected by s_state_mutex).
 static bool s_zb_ready = false;
 static bool s_has_config = false;
 static bool s_force_resync = false;
+static bool s_degraded = false;
 static uint16_t s_pan_id = 0;
 static uint8_t s_channel = 0;
 static int64_t s_permit_join_end_ms = 0;
-
-// Set in app_main when the config download or SNTP failed at boot.
-static bool s_degraded = false;
-
 static valve_event_hooks_t s_hooks = {0};
 
 static uint32_t uptime_seconds(void) {
@@ -150,17 +152,21 @@ static bool pop_unknown_device_locked(const uint8_t ieee[8], uint16_t *short_add
 }
 
 static void notify_status_changed(void) {
-    if (s_hooks.on_status_changed) {
-        s_hooks.on_status_changed();
-    }
+    void (*cb)(void) = NULL;
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    cb = s_hooks.on_status_changed;
+    xSemaphoreGive(s_state_mutex);
+    if (cb) cb();
 }
 
 void valve_register_hooks(const valve_event_hooks_t *hooks) {
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     if (hooks) {
         s_hooks = *hooks;
     } else {
         memset(&s_hooks, 0, sizeof(s_hooks));
     }
+    xSemaphoreGive(s_state_mutex);
 }
 
 // 0. HELPER: BLINK LED
@@ -185,8 +191,13 @@ static void get_timestamp(char *buf, size_t len) {
     }
 }
 
-// 1. FUNCTIONS TO TALK TO A VALVE (must NOT be called while holding s_state_mutex)
-static void set_temperature(uint16_t zb_short_addr, int16_t setpoint, const char *name) {
+// 1. FUNCTIONS TO TALK TO A VALVE
+//
+// `zb_send_*_locked()` helpers assume the caller ALREADY holds esp_zb_lock (e.g. inside
+// Zigbee stack callbacks) and do NOT block with vTaskDelay.
+// `set_temperature()` and `request_local_temperature()` are for external tasks (chrono,
+// button, UART bridge): they acquire esp_zb_lock and pace outgoing ZCL frames.
+static void zb_send_setpoint_locked(uint16_t zb_short_addr, int16_t setpoint, const char *name) {
     esp_zb_zcl_write_attr_cmd_t write_req;
     memset(&write_req, 0, sizeof(write_req));
     write_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
@@ -196,8 +207,7 @@ static void set_temperature(uint16_t zb_short_addr, int16_t setpoint, const char
     write_req.clusterID = ESP_ZB_ZCL_CLUSTER_ID_THERMOSTAT; // 0x0201
 
     // esp_zb_zcl_write_attr_cmd_req() serializes the attribute value into the
-    // outgoing ZCL frame synchronously (it returns the transaction sequence
-    // number), so a stack-local value is fine.
+    // outgoing ZCL frame synchronously, so a stack-local value is safe.
     int16_t setpoint_val = setpoint;
 
     esp_zb_zcl_attribute_t attr_field;
@@ -210,20 +220,15 @@ static void set_temperature(uint16_t zb_short_addr, int16_t setpoint, const char
     write_req.attr_number = 1;
     write_req.attr_field = &attr_field;
 
-    esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_write_attr_cmd_req(&write_req);
-    esp_zb_lock_release();
 
     char tbuf[64];
     get_timestamp(tbuf, sizeof(tbuf));
     ESP_LOGI(TAG, "%s => [%s] 0x%04x setpoint=%d (%.1f C)",
              tbuf, name, (unsigned int)zb_short_addr, setpoint, setpoint / 100.0);
-
-    // A small delay to avoid saturating the Zigbee stack when sending to multiple valves
-    vTaskDelay(pdMS_TO_TICKS(100));
 }
 
-static void request_local_temperature(uint16_t zb_short_addr) {
+static void zb_send_read_local_temp_locked(uint16_t zb_short_addr) {
     esp_zb_zcl_read_attr_cmd_t read_req;
     memset(&read_req, 0, sizeof(read_req));
     read_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
@@ -236,8 +241,21 @@ static void request_local_temperature(uint16_t zb_short_addr) {
     read_req.attr_number = 1;
     read_req.attr_field = &attr_id;
 
-    esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_read_attr_cmd_req(&read_req);
+}
+
+static void set_temperature(uint16_t zb_short_addr, int16_t setpoint, const char *name) {
+    esp_zb_lock_acquire(portMAX_DELAY);
+    zb_send_setpoint_locked(zb_short_addr, setpoint, name);
+    esp_zb_lock_release();
+
+    // A small delay to avoid saturating the Zigbee stack when sending to multiple valves
+    vTaskDelay(pdMS_TO_TICKS(100));
+}
+
+static void request_local_temperature(uint16_t zb_short_addr) {
+    esp_zb_lock_acquire(portMAX_DELAY);
+    zb_send_read_local_temp_locked(zb_short_addr);
     esp_zb_lock_release();
 
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -260,7 +278,6 @@ static void zb_restore_connections(void) {
 
     uint8_t ieees[MAX_DEVICES][8];
     bool known[MAX_DEVICES];
-    char names[MAX_DEVICES][MAX_NAME_LEN];
     int count = 0;
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
@@ -268,8 +285,6 @@ static void zb_restore_connections(void) {
     for (int i = 0; i < count; i++) {
         known[i] = g_devices[i].ieee_known;
         memcpy(ieees[i], g_devices[i].ieee_addr, 8);
-        strncpy(names[i], g_devices[i].name, MAX_NAME_LEN);
-        names[i][MAX_NAME_LEN - 1] = '\0';
     }
     xSemaphoreGive(s_state_mutex);
 
@@ -283,9 +298,10 @@ static void zb_restore_connections(void) {
     for (int i = 0; i < count; i++) {
         // 0xFFFE is unknown/missing, 0xFFFF is broadcast/error
         if (found_shorts[i] < 0xFFFE) {
-            ESP_LOGI(TAG, "   => Found cached device '%s' at 0x%04x. Restoring connection...",
-                     names[i], found_shorts[i]);
-            if (config_find_and_connect(ieees[i], found_shorts[i]) != NULL) {
+            device_config_t *d = config_find_and_connect(ieees[i], found_shorts[i]);
+            if (d != NULL) {
+                ESP_LOGI(TAG, "   => Found cached device '%s' at 0x%04x. Restoring connection...",
+                         d->name, found_shorts[i]);
                 restored++;
             }
         }
@@ -300,9 +316,16 @@ static void zb_restore_connections(void) {
 // ── Public Coordinator Control API ─────────────────────────────────────────
 
 bool valve_apply_config_json(const char *json, int len, char *err_buf, size_t err_len) {
-    device_config_t next[MAX_DEVICES];
+    // Heap-allocate the staging table to avoid ~1.5 KB stack usage on 4 KB FreeRTOS tasks.
+    device_config_t *next = (device_config_t *)calloc(MAX_DEVICES, sizeof(device_config_t));
+    if (!next) {
+        if (err_buf && err_len > 0) snprintf(err_buf, err_len, "oom");
+        return false;
+    }
+
     int next_count = 0;
     if (!config_parse_json_into(json, len, next, MAX_DEVICES, &next_count)) {
+        free(next);
         if (err_buf && err_len > 0) snprintf(err_buf, err_len, "invalid_config");
         return false;
     }
@@ -377,32 +400,34 @@ bool valve_apply_config_json(const char *json, int len, char *err_buf, size_t er
     s_has_config = true;
     if (time_ok) s_degraded = false;
 
-    if (zb_ready) {
+    if (s_zb_ready) {
         for (int i = 0; i < g_device_count; i++) {
             if (!g_devices[i].connected) continue;
+            bool do_write = g_devices[i].enabled && time_ok;
+            bool do_read = (s_local_temp[i] == UART_PROTO_TEMP_INVALID);
+            if (!do_write && !do_read) continue;
+
             pending_valve_op_t *op = &ops[op_count++];
             memset(op, 0, sizeof(*op));
             op->short_addr = g_devices[i].zb_short_addr;
             strncpy(op->name, g_devices[i].name, MAX_NAME_LEN);
             op->name[MAX_NAME_LEN - 1] = '\0';
-            if (g_devices[i].enabled && time_ok) {
-                op->write_setpoint = true;
-                op->setpoint = device_target_locked(i, &ti);
-            }
-            if (s_local_temp[i] == UART_PROTO_TEMP_INVALID) {
-                op->read_local_temp = true;
-            }
+            op->write_setpoint = do_write;
+            if (do_write) op->setpoint = device_target_locked(i, &ti);
+            op->read_local_temp = do_read;
         }
     }
     xSemaphoreGive(s_state_mutex);
 
+    free(next);
     execute_pending_ops(ops, op_count);
     notify_status_changed();
     return true;
 }
 
 bool valve_set_time(int64_t epoch, const char *tz) {
-    if (epoch <= 0) return false;
+    // Validate epoch BEFORE touching system clock so an invalid timestamp cannot clobber it.
+    if (epoch < MIN_VALID_EPOCH) return false;
 
     struct timeval tv = {
         .tv_sec = (time_t)epoch,
@@ -443,25 +468,36 @@ bool valve_permit_join(uint8_t seconds) {
     if (!zb_ready) return false;
 
     esp_zb_lock_acquire(portMAX_DELAY);
-    esp_err_t err = esp_zb_bdb_open_network(seconds);
+    esp_err_t err = (seconds > 0) ? esp_zb_bdb_open_network(seconds) : esp_zb_bdb_close_network();
     esp_zb_lock_release();
 
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "=> esp_zb_bdb_open_network(%u) failed: %s", (unsigned int)seconds, esp_err_to_name(err));
+        ESP_LOGW(TAG, "=> permit_join(%u) failed: %s", (unsigned int)seconds, esp_err_to_name(err));
         return false;
     }
 
+    // ZBOSS will emit ESP_ZB_NWK_SIGNAL_PERMIT_JOIN_STATUS which also notifies hooks,
+    // but updating s_permit_join_end_ms immediately ensures an instant get_status reflects it.
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_permit_join_end_ms = seconds > 0 ? uptime_ms() + (int64_t)seconds * 1000LL : 0;
     xSemaphoreGive(s_state_mutex);
 
-    notify_status_changed();
     return true;
 }
 
 bool valve_set_override(bool all, const uint8_t ieee[8], uart_override_mode_t mode, int16_t temp) {
     if (!all && !ieee) return false;
-    if (mode == UART_OVERRIDE_TEMP && (temp < TEMP_MIN_CENTI || temp > TEMP_MAX_CENTI)) return false;
+    switch (mode) {
+        case UART_OVERRIDE_AUTO:
+        case UART_OVERRIDE_HIGH:
+        case UART_OVERRIDE_LOW:
+            break;
+        case UART_OVERRIDE_TEMP:
+            if (temp < TEMP_MIN_CENTI || temp > TEMP_MAX_CENTI) return false;
+            break;
+        default:
+            return false;
+    }
 
     struct tm ti;
     bool time_ok = current_time_valid(&ti);
@@ -578,6 +614,7 @@ void chronothermostat_task(void *pvParameters) {
     int last_temp_poll_min = -1;
     TickType_t last_resync = 0;
     bool warned_no_time = false;
+    pending_valve_op_t ops[MAX_DEVICES];
 
     // Wait for Zigbee to be ready and valves to connect
     vTaskDelay(20000 / portTICK_PERIOD_MS);
@@ -585,13 +622,20 @@ void chronothermostat_task(void *pvParameters) {
     while (1) {
         bool time_ok = current_time_valid(&timeinfo);
 
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        bool degraded = s_degraded;
+        bool zb_ready = s_zb_ready;
+        xSemaphoreGive(s_state_mutex);
+
 #if CONFIG_VALVE_DEGRADED_RESTART_MINUTES > 0
         // WiFi is off after boot, so a missing config or clock can only be fixed by a restart
-        if (s_degraded &&
+        if (degraded &&
             xTaskGetTickCount() >= pdMS_TO_TICKS(CONFIG_VALVE_DEGRADED_RESTART_MINUTES * 60 * 1000)) {
             ESP_LOGW(TAG, "[CHRONO] Config or time missing since boot: restarting to retry...");
             esp_restart();
         }
+#else
+        (void)degraded;
 #endif
 
         // Without a valid clock the schedule is meaningless: leave the valves untouched
@@ -605,6 +649,12 @@ void chronothermostat_task(void *pvParameters) {
         }
         warned_no_time = false;
 
+        // Wait until Zigbee finishes formation/restore before running initial resync or polls
+        if (!zb_ready) {
+            vTaskDelay(2000 / portTICK_PERIOD_MS);
+            continue;
+        }
+
         // Periodic log and room-temperature poll every 5 minutes
         bool do_temp_poll = (timeinfo.tm_min % 5 == 0 && timeinfo.tm_min != last_temp_poll_min);
         if (do_temp_poll) {
@@ -612,15 +662,14 @@ void chronothermostat_task(void *pvParameters) {
             char tbuf[64];
             get_timestamp(tbuf, sizeof(tbuf));
 
-            pending_valve_op_t poll_ops[MAX_DEVICES];
             int poll_count = 0;
 
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             ESP_LOGI(TAG, "%s [CHRONO] Status | Devices: %d", tbuf, g_device_count);
             for (int i = 0; i < g_device_count; i++) {
                 device_config_t *d = &g_devices[i];
-                if (d->connected && s_zb_ready) {
-                    pending_valve_op_t *op = &poll_ops[poll_count++];
+                if (d->connected) {
+                    pending_valve_op_t *op = &ops[poll_count++];
                     memset(op, 0, sizeof(*op));
                     op->short_addr = d->zb_short_addr;
                     op->read_local_temp = true;
@@ -641,7 +690,7 @@ void chronothermostat_task(void *pvParameters) {
             }
             xSemaphoreGive(s_state_mutex);
 
-            execute_pending_ops(poll_ops, poll_count);
+            execute_pending_ops(ops, poll_count);
         }
 
         // Check if a time-sync forced an immediate resync
@@ -651,7 +700,8 @@ void chronothermostat_task(void *pvParameters) {
         xSemaphoreGive(s_state_mutex);
 
         // Every new minute (or forced resync), check if action is needed
-        if (timeinfo.tm_min != last_minute || force_resync) {
+        bool new_minute = (timeinfo.tm_min != last_minute || timeinfo.tm_hour != last_hour);
+        if (new_minute || force_resync) {
             // Re-send the current target on the first run (devices restored from the
             // stack cache after a reboot have not received it) and periodically, so a
             // lost write does not leave a valve wrong until the next slot transition.
@@ -660,17 +710,16 @@ void chronothermostat_task(void *pvParameters) {
                            xTaskGetTickCount() - last_resync >= pdMS_TO_TICKS(CONFIG_VALVE_RESYNC_MINUTES * 60 * 1000));
             if (resync) last_resync = xTaskGetTickCount();
 
-            pending_valve_op_t ops[MAX_DEVICES];
             int op_count = 0;
             bool slot_changed = false;
 
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             for (int i = 0; i < g_device_count; i++) {
                 device_config_t *d = &g_devices[i];
-                if (!d->enabled || !d->connected || !s_zb_ready) continue;
+                if (!d->enabled || !d->connected) continue;
 
                 bool transition = false;
-                if (last_minute != -1 && !force_resync) {
+                if (last_minute != -1 && new_minute) {
                     int16_t target_hour = config_get_current_temp(d, timeinfo.tm_hour, timeinfo.tm_min);
                     int16_t target_prev = config_get_current_temp(d, last_hour, last_minute);
                     transition = target_hour != target_prev;
@@ -751,13 +800,16 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
             const esp_zb_zcl_cmd_read_attr_resp_message_t *resp =
                 (const esp_zb_zcl_cmd_read_attr_resp_message_t *)message;
             if (resp->info.status == ESP_ZB_ZCL_STATUS_SUCCESS &&
+                resp->info.src_address.addr_type == ESP_ZB_ZCL_ADDR_TYPE_SHORT &&
                 resp->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_THERMOSTAT) {
                 for (const esp_zb_zcl_read_attr_resp_variable_t *var = resp->variables; var; var = var->next) {
                     if (var->status == ESP_ZB_ZCL_STATUS_SUCCESS &&
                         var->attribute.id == ESP_ZB_ZCL_ATTR_THERMOSTAT_LOCAL_TEMPERATURE_ID &&
                         var->attribute.data.type == ESP_ZB_ZCL_ATTR_TYPE_S16 &&
-                        var->attribute.data.value != NULL) {
-                        int16_t temp = *(const int16_t *)var->attribute.data.value;
+                        var->attribute.data.value != NULL &&
+                        var->attribute.data.size >= sizeof(int16_t)) {
+                        int16_t temp = 0;
+                        memcpy(&temp, var->attribute.data.value, sizeof(temp));
                         update_device_local_temp(resp->info.src_address.u.short_addr, temp);
                     }
                 }
@@ -768,11 +820,14 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
         case ESP_ZB_CORE_REPORT_ATTR_CB_ID: {
             const esp_zb_zcl_report_attr_message_t *rep = (const esp_zb_zcl_report_attr_message_t *)message;
             if (rep->status == ESP_ZB_ZCL_STATUS_SUCCESS &&
+                rep->src_address.addr_type == ESP_ZB_ZCL_ADDR_TYPE_SHORT &&
                 rep->cluster == ESP_ZB_ZCL_CLUSTER_ID_THERMOSTAT &&
                 rep->attribute.id == ESP_ZB_ZCL_ATTR_THERMOSTAT_LOCAL_TEMPERATURE_ID &&
                 rep->attribute.data.type == ESP_ZB_ZCL_ATTR_TYPE_S16 &&
-                rep->attribute.data.value != NULL) {
-                int16_t temp = *(const int16_t *)rep->attribute.data.value;
+                rep->attribute.data.value != NULL &&
+                rep->attribute.data.size >= sizeof(int16_t)) {
+                int16_t temp = 0;
+                memcpy(&temp, rep->attribute.data.value, sizeof(temp));
                 update_device_local_temp(rep->src_address.u.short_addr, temp);
             }
             break;
@@ -796,15 +851,19 @@ static void mark_zb_ready_and_notify(void) {
     struct tm ti;
     bool time_ok = current_time_valid(&ti);
 
+    void (*ready_cb)(uint16_t, uint8_t, bool, bool) = NULL;
+    bool has_cfg = false;
+
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_zb_ready = true;
     s_pan_id = pan_id;
     s_channel = channel;
-    bool has_cfg = s_has_config;
+    has_cfg = s_has_config;
+    ready_cb = s_hooks.on_zb_ready;
     xSemaphoreGive(s_state_mutex);
 
-    if (s_hooks.on_zb_ready) {
-        s_hooks.on_zb_ready(pan_id, channel, has_cfg, time_ok);
+    if (ready_cb) {
+        ready_cb(pan_id, channel, has_cfg, time_ok);
     }
 }
 
@@ -876,21 +935,25 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
             ESP_LOGI(TAG, "=> Device announced: 0x%04x (IEEE: %s)", (unsigned int)short_addr, ieee_str);
 
             bool matched = false;
+            bool enabled = false;
             bool should_write = false;
             int16_t target = 0;
             char matched_name[MAX_NAME_LEN] = {0};
+            void (*joined_cb)(const uint8_t[8], uint16_t, bool, const char *) = NULL;
 
             struct tm ti;
             bool time_ok = current_time_valid(&ti);
 
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+            joined_cb = s_hooks.on_device_joined;
             device_config_t *found = config_find_and_connect(ieee, short_addr);
             if (found) {
                 matched = true;
+                enabled = found->enabled;
                 strncpy(matched_name, found->name, MAX_NAME_LEN);
                 matched_name[MAX_NAME_LEN - 1] = '\0';
                 pop_unknown_device_locked(ieee, NULL);
-                if (found->enabled && time_ok) {
+                if (enabled && time_ok) {
                     target = device_target_locked((int)(found - g_devices), &ti);
                     should_write = true;
                 }
@@ -902,23 +965,24 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
             if (matched) {
                 ESP_LOGI(TAG, "=> MATCHING: '%s' -> 0x%04x", matched_name, (unsigned int)short_addr);
                 blink_led(2, 80, 80); // Fast double blink on successful connection
-                if (should_write) {
-                    ESP_LOGI(TAG, "=> Setting immediately %.1f C", target / 100.0);
-                    set_temperature(short_addr, target, matched_name);
+                if (!enabled) {
+                    ESP_LOGI(TAG, "=> '%s' is disabled in config: setpoint left untouched", matched_name);
                 } else if (!time_ok) {
                     ESP_LOGW(TAG, "=> Time not synchronized: setpoint left untouched");
-                } else {
-                    ESP_LOGI(TAG, "=> '%s' is disabled in config: setpoint left untouched", matched_name);
+                } else if (should_write) {
+                    ESP_LOGI(TAG, "=> Setting immediately %.1f C", target / 100.0);
+                    // Already running inside the Zigbee task (esp_zb_lock held): send without re-locking or delaying.
+                    zb_send_setpoint_locked(short_addr, target, matched_name);
                 }
-                request_local_temperature(short_addr);
+                zb_send_read_local_temp_locked(short_addr);
             } else {
                 ESP_LOGW(TAG, "=> Device 0x%04x NOT found in JSON config!", (unsigned int)short_addr);
                 ESP_LOGW(TAG, "   Update 'ieee' in config with: \"%s\"", ieee_str);
             }
             ESP_LOGI(TAG, "================================================");
 
-            if (s_hooks.on_device_joined) {
-                s_hooks.on_device_joined(ieee, short_addr, matched, matched ? matched_name : NULL);
+            if (joined_cb) {
+                joined_cb(ieee, short_addr, matched, matched ? matched_name : NULL);
             }
             notify_status_changed();
             break;
@@ -1133,8 +1197,12 @@ void app_main(void) {
         blink_led(g_device_count, 150, 150);
     }
 
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_degraded = !cfg_ok || !time_ok;
-    if (s_degraded && CONFIG_VALVE_DEGRADED_RESTART_MINUTES > 0) {
+    bool degraded = s_degraded;
+    xSemaphoreGive(s_state_mutex);
+
+    if (degraded && CONFIG_VALVE_DEGRADED_RESTART_MINUTES > 0) {
         ESP_LOGW(TAG, "=> Degraded start: will restart in %d min to retry config/time",
                  CONFIG_VALVE_DEGRADED_RESTART_MINUTES);
     }
@@ -1158,5 +1226,5 @@ void app_main(void) {
     switch_driver_init(button_func_pair, PAIR_SIZE(button_func_pair), zb_buttons_handler);
 
     xTaskCreate(chronothermostat_task, "task_crono", 4096, NULL, 5, NULL);
-    xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 5, NULL);
+    xTaskCreate(esp_zb_task, "Zigbee_main", 6144, NULL, 5, NULL);
 }

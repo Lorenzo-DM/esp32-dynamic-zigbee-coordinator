@@ -40,7 +40,14 @@
         .host_connection_mode = ZB_HOST_CONNECTION_MODE_NONE, \
     }
 
-/* Optional event hooks used by Companion (UART) mode; NULL in Standalone mode. */
+/*
+ * Optional event hooks used by Companion (UART) mode; NULL in Standalone mode.
+ *
+ * IMPORTANT: Hooks may be invoked from the Zigbee task while `esp_zb_lock` is
+ * held (never while `s_state_mutex` is held). Callbacks MUST be non-blocking
+ * (e.g., enqueue a notification or wake a task) and MUST NEVER call
+ * `esp_zb_lock_acquire()` or block on a task that calls `valve_*` APIs.
+ */
 typedef struct {
     void (*on_zb_ready)(uint16_t pan_id, uint8_t channel, bool has_config, bool time_valid);
     void (*on_device_joined)(const uint8_t ieee[8], uint16_t short_addr, bool matched, const char *name);
