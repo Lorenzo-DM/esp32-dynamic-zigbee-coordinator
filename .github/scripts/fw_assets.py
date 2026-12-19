@@ -46,7 +46,7 @@ TARGETS = [
         "merged": "ha_valve_regulator-esp32c6-companion-merged.bin",
         "aliases": [],
         "manifest": "manifest-c6-companion.json",
-        "pages_bin": "ha_valve_regulator-esp32c6-companion.bin",
+        "pages_bin": "ha_valve_regulator-esp32c6-companion-merged.bin",
         "parts": {
             "app": "ha_valve_regulator-esp32c6-companion.bin",
             "bootloader": "bootloader-esp32c6-companion.bin",
@@ -60,7 +60,7 @@ TARGETS = [
         "merged": "ha_valve_regulator-esp32c3-web-companion-merged.bin",
         "aliases": [],
         "manifest": "manifest-c3-companion.json",
-        "pages_bin": "ha_valve_regulator-esp32c3-web-companion.bin",
+        "pages_bin": "ha_valve_regulator-esp32c3-web-companion-merged.bin",
         "parts": {
             "app": "ha_valve_regulator-esp32c3-web-companion.bin",
             "bootloader": "bootloader-esp32c3-web-companion.bin",
@@ -102,14 +102,21 @@ def require_dist_image(target):
     return src
 
 
+def clean_dir(path):
+    path = Path(path)
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 # ── release ────────────────────────────────────────────────────────────────
 
 
 def cmd_release():
-    ref_name = os.environ.get("GITHUB_REF_NAME", "")
-    version = ref_name[1:] if ref_name.startswith("v") else (ref_name or "dev")
-    out = Path("release-assets")
-    out.mkdir(exist_ok=True)
+    ref_name = os.environ.get("RELEASE_TAG") or os.environ.get("GITHUB_REF_NAME", "")
+    version = ref_name.removeprefix("v") if ref_name else "dev"
+    out = clean_dir("release-assets")
 
     for target in TARGETS:
         shutil.copy2(require_dist_image(target), out / target["merged"])
@@ -136,21 +143,26 @@ def http_get(url, headers, timeout):
         return resp.read()
 
 
-def version_entry(vid, label, channel, date, release_url, targets):
-    entry = {
-        "id": vid,
-        "label": label,
-        "channel": channel,
-        "date": date,
-        "releaseUrl": release_url,
-        "targets": targets,
-    }
+def sync_legacy_fields(entry):
     # Legacy (pre multi-target) fields: ESP32-C6 Standalone build.
-    legacy = targets.get("c6-standalone")
+    legacy = entry.get("targets", {}).get("c6-standalone")
     if legacy:
         entry["manifest"] = legacy["manifest"]
         entry["binary"] = legacy["binary"]
     return entry
+
+
+def version_entry(vid, label, channel, date, release_url, targets):
+    return sync_legacy_fields(
+        {
+            "id": vid,
+            "label": label,
+            "channel": channel,
+            "date": date,
+            "releaseUrl": release_url,
+            "targets": targets,
+        }
+    )
 
 
 def mirror_release(rel, site, headers, token):
@@ -159,11 +171,13 @@ def mirror_release(rel, site, headers, token):
     if rel.get("draft") or not tag or not SAFE_TAG_RE.fullmatch(tag):
         return None
 
-    assets = rel.get("assets") or []
+    assets_by_name = {
+        a.get("name"): a for a in (rel.get("assets") or []) if a.get("name")
+    }
     targets_out = {}
     for target in TARGETS:
         names = [target["merged"], *target["aliases"]]
-        asset = next((a for a in assets if a.get("name") in names), None)
+        asset = next((assets_by_name[n] for n in names if n in assets_by_name), None)
         if not asset:
             continue
         rel_dir = site / "firmware" / tag / target["id"]
@@ -182,7 +196,7 @@ def mirror_release(rel, site, headers, token):
         (rel_dir / "firmware.bin").write_bytes(data)
         write_json(
             rel_dir / "manifest.json",
-            build_manifest(target, tag.lstrip("v"), "firmware.bin"),
+            build_manifest(target, tag.removeprefix("v"), "firmware.bin"),
         )
         targets_out[target["id"]] = {
             "manifest": f"firmware/{tag}/{target['id']}/manifest.json",
@@ -207,18 +221,19 @@ def mirror_release(rel, site, headers, token):
 def cmd_pages():
     repo = os.environ["GITHUB_REPOSITORY"]
     token = os.environ.get("GH_TOKEN", "")
-    ref_type = os.environ.get("GITHUB_REF_TYPE", "")
-    ref_name = os.environ.get("GITHUB_REF_NAME", "")
+    release_tag = os.environ.get("RELEASE_TAG", "")
+    ref_type = "tag" if release_tag else os.environ.get("GITHUB_REF_TYPE", "")
+    ref_name = release_tag or os.environ.get("GITHUB_REF_NAME", "")
     sha = os.environ.get("GITHUB_SHA", "")
     sha_short = sha[:7]
     today = datetime.date.today().isoformat()
 
-    site = Path("_site")
+    site = clean_dir("_site")
     (site / "firmware").mkdir(parents=True, exist_ok=True)
     shutil.copytree("docs", site, dirs_exist_ok=True)
 
     if ref_type == "tag":
-        fw_version = ref_name[1:] if ref_name.startswith("v") else ref_name
+        fw_version = ref_name.removeprefix("v")
     else:
         fw_version = sha_short
 
@@ -257,26 +272,34 @@ def cmd_pages():
         releases = []
 
     versions = []
-    seen_tags = set()
+    by_tag = {}
     for rel in releases:
         entry = mirror_release(rel, site, headers, token)
         if entry:
             versions.append(entry)
-            seen_tags.add(entry["id"])
+            by_tag[entry["id"]] = entry
 
-    if ref_type == "tag" and ref_name not in seen_tags:
-        versions.insert(
-            0,
-            version_entry(
-                ref_name,
-                ref_name,
-                "release",
-                today,
-                f"https://github.com/{repo}/releases/tag/{ref_name}",
-                current_targets,
-            ),
-        )
-    elif ref_type != "tag":
+    if ref_type == "tag":
+        if ref_name in by_tag:
+            # Guard against concurrent release.yml uploads: backfill any target
+            # not yet present on the GitHub Release from the just-built current_targets.
+            existing = by_tag[ref_name]
+            for tid, tinfo in current_targets.items():
+                existing["targets"].setdefault(tid, tinfo)
+            sync_legacy_fields(existing)
+        else:
+            versions.insert(
+                0,
+                version_entry(
+                    ref_name,
+                    ref_name,
+                    "release",
+                    today,
+                    f"https://github.com/{repo}/releases/tag/{ref_name}",
+                    current_targets,
+                ),
+            )
+    else:
         versions.append(
             version_entry(
                 f"dev-{sha_short}",

@@ -58,6 +58,7 @@ jobs:
       - name: Assemble GitHub Pages site
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
         run: python3 .github/scripts/fw_assets.py pages
 
       - name: Setup Pages

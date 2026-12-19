@@ -55,12 +55,14 @@ jobs:
       # (ha_valve_regulator-esp32c6-merged.bin, ha_valve_regulator.bin, bootloader.bin,
       # partition-table.bin, manifest.json); Companion assets are added alongside.
       - name: Prepare release assets
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: python3 .github/scripts/fw_assets.py release
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber

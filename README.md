@@ -212,7 +212,7 @@ The [`docs/`](docs/) directory contains a static browser utility (Chrome, Edge, 
 
 - **Flash the hosted CI/Release build**: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) builds and merges all three firmware images and deploys `docs/` + manifests (`manifest.json`, `manifest-c6-companion.json`, `manifest-c3-companion.json`) + the downloadable `.bin` files + `versions.json` (the version list, including mirrored GitHub Releases) to GitHub Pages on pushes to `master`/`develop`, version tags and releases (enable *Settings → Pages → Source: GitHub Actions* in your repository). Older releases that only contain the ESP32-C6 Standalone binary remain selectable for that firmware.
 - **Configure runtime settings (NVS)**: Write the settings directly to the NVS partition (`0x9000`) via USB flash (without touching `zb_storage` Zigbee pairings; the page also checks that the connected chip matches the selected firmware) or over the serial console (`CFG SET` / `CFG GET` / `CFG REBOOT`).
-- **Flash a local build**: Select your `build/ha_valve_regulator.bin` (offset `0x10000`), a merged binary (`0x0`), or the 3-part ESP-IDF build (`bootloader.bin`, `partition-table.bin`, `ha_valve_regulator.bin`).
+- **Flash a local build**: Select your application binary (`build/ha_valve_regulator.bin` or `companion_c3/build/valve_companion_c3.bin` at offset `0x10000`), a merged binary (`0x0`), or the 3-part ESP-IDF build (`bootloader.bin`, `partition-table.bin`, application `.bin`).
 - **Live Serial Logs**: Connect over USB (`115200` baud), reset the board from the browser, filter by log level (`E`/`W`/`I`/`D`) or text, copy/download `.log` files, and copy newly discovered Zigbee TRV `ieee` addresses with one click.
 
 To run the web page locally:

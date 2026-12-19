@@ -16,6 +16,8 @@ const TARGETS = {
     chip: "ESP32-C6",
     description:
       "Single-board setup: connects to Wi-Fi at boot, downloads config.json from your URL, then runs Zigbee only.",
+    configLead:
+      "Write Wi-Fi credentials and your config repository URL directly to NVS over USB. Zigbee pairings are preserved.",
     config: { url: true },
     defaultName: "ESP32-C6-ZIGBEE",
     resetsAppData: false,
@@ -25,6 +27,7 @@ const TARGETS = {
     chip: "ESP32-C6",
     description:
       "Zigbee-only coordinator driven by an ESP32-C3 Web Companion over UART. No Wi-Fi or URL configuration.",
+    configLead: "No runtime NVS configuration is required for the ESP32-C6 Companion firmware.",
     config: null,
     defaultName: "",
     resetsAppData: false,
@@ -34,6 +37,8 @@ const TARGETS = {
     chip: "ESP32-C3",
     description:
       "Always-on Wi-Fi Web UI and REST API for the ESP32-C6 Companion. Needs Wi-Fi credentials and an optional device name.",
+    configLead:
+      "Write Wi-Fi credentials and optional device name directly to NVS over USB for the ESP32-C3 Web Companion.",
     config: { url: false },
     defaultName: "VALVE_WEB_C3",
     resetsAppData: true,
@@ -359,8 +364,6 @@ function setCurrentTarget(targetId, { persist = true } = {}) {
 }
 
 targetSelect.addEventListener("change", () => setCurrentTarget(targetSelect.value));
-
-loadHostedVersions();
 
 // ── Serial Log Monitor ────────────────────────────────────────────────────
 const serialConnectBtn = document.getElementById("serial-connect-btn");
@@ -1021,6 +1024,7 @@ flashForm.addEventListener("submit", async (event) => {
 
 // ── Device Configuration (NVS + Serial Console) ───────────────────────────
 const nvsForm = document.getElementById("nvs-config-form");
+const cfgPanelLead = document.getElementById("cfg-panel-lead");
 const cfgTargetLine = document.getElementById("cfg-target-line");
 const cfgNoneNote = document.getElementById("cfg-none-note");
 const cfgUrlField = document.getElementById("cfg-url-field");
@@ -1046,6 +1050,7 @@ function updateConfigureUI() {
   const target = getTarget();
   const hasForm = Boolean(target.config);
 
+  cfgPanelLead.textContent = target.configLead;
   cfgTargetLine.textContent = `Selected firmware: ${target.label}. Change it in the Install tab.`;
   cfgNoneNote.hidden = hasForm;
   nvsForm.hidden = !hasForm;
@@ -1207,7 +1212,12 @@ nvsSerialSendBtn.addEventListener("click", async () => {
   }
 
   const unsafe = /[\r\n]/;
-  if (unsafe.test(cfg.wifiPass) || unsafe.test(cfg.wifiSsid) || unsafe.test(cfg.deviceName)) {
+  if (
+    unsafe.test(cfg.wifiPass) ||
+    unsafe.test(cfg.wifiSsid) ||
+    unsafe.test(cfg.deviceName) ||
+    unsafe.test(cfg.baseUrl)
+  ) {
     showNvsError("Values cannot contain newline characters for serial transfer.");
     return;
   }
@@ -1267,3 +1277,4 @@ try {
   // Storage unavailable
 }
 setCurrentTarget(initialTargetId, { persist: false });
+loadHostedVersions();

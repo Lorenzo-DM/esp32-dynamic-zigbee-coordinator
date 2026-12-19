@@ -28,6 +28,8 @@ case "${target_id}" in
     build_dir="${root}/build_c6_companion"
     merged=ha_valve_regulator-esp32c6-companion-merged.bin
     app_bin=ha_valve_regulator.bin
+    # Remove any stale sdkconfig from prior local runs so defaults overlays always apply.
+    rm -f "${root}/sdkconfig.c6_companion"
     # Separate sdkconfig + defaults overlay so it never clashes with the standalone build.
     idf_extra=(-DSDKCONFIG="${root}/sdkconfig.c6_companion"
                "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.companion")
@@ -48,8 +50,23 @@ esac
 
 export IDF_TARGET="${chip}"
 cd "${project_dir}"
-idf.py -B "${build_dir}" "${idf_extra[@]}" set-target "${chip}"
-idf.py -B "${build_dir}" "${idf_extra[@]}" build
+idf.py -B "${build_dir}" ${idf_extra[@]+"${idf_extra[@]}"} set-target "${chip}"
+idf.py -B "${build_dir}" ${idf_extra[@]+"${idf_extra[@]}"} build
+
+case "${target_id}" in
+  c6-standalone)
+    if grep -q '^CONFIG_VALVE_MODE_COMPANION=y$' "${root}/sdkconfig"; then
+      echo "Error: c6-standalone build unexpectedly has CONFIG_VALVE_MODE_COMPANION=y" >&2
+      exit 1
+    fi
+    ;;
+  c6-companion)
+    if ! grep -q '^CONFIG_VALVE_MODE_COMPANION=y$' "${root}/sdkconfig.c6_companion"; then
+      echo "Error: c6-companion build is missing CONFIG_VALVE_MODE_COMPANION=y" >&2
+      exit 1
+    fi
+    ;;
+esac
 
 cd "${build_dir}"
 esptool.py --chip "${chip}" merge_bin -o "${root}/dist/${merged}" @flash_args

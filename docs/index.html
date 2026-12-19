@@ -289,7 +289,7 @@
         <div class="panel-body panel-narrow">
           <div class="panel-head">
             <h1>Configure Device</h1>
-            <p class="panel-lead">
+            <p id="cfg-panel-lead" class="panel-lead">
               Write the runtime settings of the selected firmware directly to NVS over USB. Zigbee pairings are preserved.
             </p>
           </div>
@@ -363,6 +363,12 @@
               </span>
             </div>
 
+            <p id="nvs-c3-warning" class="banner banner-warning" hidden>
+              <strong>Note:</strong> Saving via USB replaces the entire NVS partition (<code>0x9000</code>), including
+              any schedule saved in the ESP32-C3 Web UI. To update Wi-Fi without erasing the schedule, use
+              <strong>Send via Serial</strong> in Advanced options.
+            </p>
+
             <p id="nvs-error" class="field-error" role="alert" hidden></p>
             <p id="nvs-status" class="status-note" role="status" aria-live="polite" hidden></p>
 
@@ -398,11 +404,6 @@
                     Download nvs.bin
                   </button>
                 </div>
-
-                <p id="nvs-c3-warning" class="hint" hidden>
-                  Writing the NVS image replaces the whole NVS partition, including the schedule saved by the Web UI
-                  on the ESP32-C3. Re-save it from the Web UI afterwards.
-                </p>
 
                 <p class="hint">
                   Writes to NVS partition <code>0x9000</code>. Serial commands require an active connection in
