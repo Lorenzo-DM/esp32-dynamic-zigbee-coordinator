@@ -49,6 +49,10 @@ static void test_parse_ieee(void) {
     CHECK(!config_parse_ieee("-1", out));          // unknown marker
     CHECK(!config_parse_ieee("1234", out));        // too short
     CHECK(!config_parse_ieee("", out));            // empty
+
+    char formatted[17];
+    config_format_ieee(expect, formatted);
+    CHECK(strcmp(formatted, "00124b002a123456") == 0);
 }
 
 // ── config_get_current_temp ────────────────────────────────────────────────
@@ -240,6 +244,25 @@ static void test_find_and_connect(void) {
     CHECK(config_find_and_connect(other, 0x9999) == NULL);
 }
 
+static void test_parse_json_into_preserves_globals(void) {
+    printf("test_parse_json_into_preserves_globals\n");
+    const char *good = "{\"devices\":[{\"name\":\"Keep\",\"enabled\":true}]}";
+    CHECK(config_parse_json(good, (int)strlen(good)) == true);
+    CHECK(g_device_count == 1);
+
+    device_config_t tmp[MAX_DEVICES];
+    int count = 99;
+    const char *bad = "{\"not_devices\":[]}";
+    CHECK(config_parse_json_into(bad, (int)strlen(bad), tmp, MAX_DEVICES, &count) == false);
+    CHECK(g_device_count == 1);
+    CHECK(strcmp(g_devices[0].name, "Keep") == 0);
+
+    const char *empty = "{\"devices\":[]}";
+    CHECK(config_parse_json_into(empty, (int)strlen(empty), tmp, MAX_DEVICES, &count) == true);
+    CHECK(count == 0);
+    CHECK(g_device_count == 1);
+}
+
 int main(void) {
     test_parse_time();
     test_parse_ieee();
@@ -253,6 +276,7 @@ int main(void) {
     test_parse_json_non_object_array_elements();
     test_parse_json_devices_only_at_root();
     test_find_and_connect();
+    test_parse_json_into_preserves_globals();
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
