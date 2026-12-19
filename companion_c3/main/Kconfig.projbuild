@@ -1,0 +1,57 @@
+menu "Valve Companion (ESP32-C3) Configuration"
+
+    config COMPANION_UART_PORT
+        int "UART port number"
+        default 1
+        range 0 1
+        help
+            UART peripheral connected to the ESP32-C6 coordinator (UART1 leaves UART0/USB free for logs).
+
+    config COMPANION_UART_TX_GPIO
+        int "UART TX GPIO number"
+        default 4
+        range 0 21
+        help
+            ESP32-C3 TX pin (connect to ESP32-C6 RX GPIO7). Default GPIO4 avoids C3 strapping/USB pins.
+
+    config COMPANION_UART_RX_GPIO
+        int "UART RX GPIO number"
+        default 5
+        range 0 21
+        help
+            ESP32-C3 RX pin (connect to ESP32-C6 TX GPIO6). Default GPIO5 avoids C3 strapping/USB pins.
+
+    config COMPANION_UART_BAUD
+        int "UART baud rate"
+        default 115200
+        range 9600 921600
+        help
+            Baud rate for the NDJSON link (must match the ESP32-C6 coordinator).
+
+    config COMPANION_NTP_SERVER
+        string "SNTP server"
+        default "pool.ntp.org"
+        help
+            Hostname of the NTP server used for wall-clock synchronization.
+
+    config COMPANION_TIMEZONE
+        string "POSIX timezone string"
+        default "CET-1CEST,M3.5.0,M10.5.0/3"
+        help
+            POSIX TZ string used locally and pushed to the ESP32-C6 coordinator.
+
+    config COMPANION_HTTP_PORT
+        int "HTTP server port"
+        default 80
+        range 1 65535
+        help
+            TCP port for the embedded Web UI and REST API.
+
+    config COMPANION_TIME_SYNC_MINUTES
+        int "Periodic time re-sync interval to C6 (minutes)"
+        default 60
+        range 5 1440
+        help
+            How often the C3 re-sends its NTP wall clock to the C6 to prevent RTC drift.
+
+endmenu
