@@ -4,12 +4,13 @@ This project implements a **Zigbee Gateway / Coordinator** centered around an **
 
 ## Operating Modes
 
-You can deploy the project in two fully supported modes (selected via `menuconfig`):
+You can deploy the project in three firmware variants (the first two are the ESP32-C6 modes selected via `menuconfig`; all three can be flashed from the [Web Flasher](#web-flasher--serial-log-monitor)):
 
-| Mode | Hardware | How it works |
-|------|----------|--------------|
-| **Standalone** *(default)* | **1× ESP32-C6** | Connects to Wi-Fi at boot to sync time via SNTP and download `config.json` from a URL (e.g. **Forgejo** or **GitHub**), then shuts down Wi-Fi so the 2.4 GHz radio is dedicated to Zigbee. |
-| **Web Companion** *(optional)* | **ESP32-C6 + ESP32-C3** | The ESP32-C6 runs **Zigbee only** (zero Wi-Fi/radio sharing) while the ESP32-C3 stays on Wi-Fi serving an always-on **Web UI & REST API** over a 3-wire UART link. Schedules still execute autonomously on the C6 (with NVS fallback). |
+| Firmware | Hardware | How it works |
+|----------|----------|--------------|
+| **ESP32-C6 — Standalone** *(default)* | **1× ESP32-C6** | Connects to Wi-Fi at boot to sync time via SNTP and download `config.json` from a URL (e.g. **Forgejo** or **GitHub**), then shuts down Wi-Fi so the 2.4 GHz radio is dedicated to Zigbee. Wi-Fi + URL are stored in NVS. |
+| **ESP32-C6 — Companion (UART)** | **ESP32-C6** (+ ESP32-C3) | Zigbee only (zero Wi-Fi/radio sharing). Time and `config.json` are pushed by the ESP32-C3 over a 3-wire UART link; schedules keep running autonomously on the C6 (NVS fallback). **No Wi-Fi/URL configuration needed.** |
+| **ESP32-C3 — Web Companion** | **ESP32-C3** (+ ESP32-C6 Companion) | Stays on Wi-Fi serving an always-on **Web UI & REST API**. Wi-Fi credentials and device name are stored in NVS (no URL needed). |
 
 ## Key Features
 
@@ -63,7 +64,7 @@ git submodule update --init --recursive
 
 You can configure `WIFI_SSID`, `WIFI_PASS`, `BASE_URL`, and `DEVICE_NAME` in two ways (**NVS takes precedence** over `secrets.h`):
 
-1. **At runtime via NVS (recommended for pre-built CI/Release binaries)**: Open the [Web Flasher](docs/) and use **Device Configuration (NVS)** to write settings directly to flash (`0x9000`) over USB, or send `CFG SET ssid=...` / `pass=...` / `url=...` / `name=...` + `CFG REBOOT` over the primary serial console.
+1. **At runtime via NVS (recommended for pre-built CI/Release binaries)**: Open the [Web Flasher](docs/), select **ESP32-C6 — Standalone** and use the **Configure** tab to write settings directly to flash (`0x9000`) over USB, or send `CFG SET ssid=...` / `pass=...` / `url=...` / `name=...` + `CFG REBOOT` over the primary serial console.
 2. **At compile time**: Copy `main/secrets.example` to `main/secrets.h` (git-ignored) and fill in:
 
 | Define        | Description                                                              |
@@ -128,14 +129,19 @@ idf.py build flash monitor
 
 ### 3. Flash the ESP32-C3 (`companion_c3/`)
 
-1. Copy `companion_c3/main/secrets.example` to `companion_c3/main/secrets.h` and fill in `WIFI_SSID` and `WIFI_PASS`.
-2. Build and flash from the `companion_c3/` directory:
+Wi-Fi credentials and the device name are read at runtime from NVS (namespace `app_cfg`), falling back to `companion_c3/main/secrets.h` (placeholders such as `YOUR_WIFI_SSID` are ignored). Pick one:
+
+- **Pre-built binary (recommended)**: flash **ESP32-C3 — Web Companion** from the [Web Flasher](#web-flasher--serial-log-monitor), then use its *Configure* tab (Wi-Fi + device name) or the serial console `CFG SET ssid=...` / `pass=...` / `name=...` + `CFG REBOOT` (also `CFG GET`, `CFG CLEAR`). Without Wi-Fi configured the C3 logs a warning and does not start the Web UI.
+- **Compile-time**: copy `companion_c3/main/secrets.example` to `companion_c3/main/secrets.h` and fill in `WIFI_SSID` and `WIFI_PASS`, then:
    ```bash
    cd companion_c3
    idf.py set-target esp32c3
    idf.py build flash monitor
    ```
-3. Check the serial monitor for the printed IP address (`Web UI: http://<ip>/`) and open it in your browser.
+
+Check the serial monitor for the printed IP address (`Web UI: http://<ip>/`) and open it in your browser.
+
+> **Note**: the NVS image written by the Web Flasher replaces the whole NVS partition, including the schedule saved by the C3 Web UI (re-save it from the browser). The `CFG` serial console reads the primary console (UART0 by default); on boards that only expose the native USB port, enable `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` in `menuconfig`.
 
 ### Web UI & REST API
 
@@ -196,10 +202,16 @@ Limits and validation:
 
 ## Web Flasher & Serial Log Monitor
 
-The [`docs/`](docs/) directory contains a static browser utility (Chrome, Edge, or Opera over HTTPS or `http://localhost`) powered by **ESP Web Tools**, **esptool-js**, and the **Web Serial API**:
+The [`docs/`](docs/) directory contains a static browser utility (Chrome, Edge, or Opera over HTTPS or `http://localhost`) powered by **ESP Web Tools**, **esptool-js**, and the **Web Serial API**. In the *Install* tab pick the firmware first:
 
-- **Flash the hosted CI/Release build**: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) builds and merges the ESP32-C6 firmware and deploys `docs/` + `manifest.json` + the downloadable `.bin` to GitHub Pages on pushes to `master` and on releases (enable *Settings → Pages → Source: GitHub Actions* in your repository).
-- **Configure Wi-Fi & URL (NVS)**: Write `WIFI_SSID`, `WIFI_PASS`, `BASE_URL`, and `DEVICE_NAME` directly to the NVS partition (`0x9000`) via USB flash (without touching `zb_storage` Zigbee pairings) or over the serial console (`CFG SET` / `CFG GET` / `CFG REBOOT`).
+| Selection | Chip | *Configure* tab (NVS `app_cfg` at `0x9000`) |
+|-----------|------|---------------------------------------------|
+| **ESP32-C6 — Standalone** | `ESP32-C6` | Wi-Fi SSID/password, `BASE_URL`, device name |
+| **ESP32-C6 — Companion (UART)** | `ESP32-C6` | Nothing to configure (Zigbee only) |
+| **ESP32-C3 — Web Companion** | `ESP32-C3` | Wi-Fi SSID/password, device name (no URL) |
+
+- **Flash the hosted CI/Release build**: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) builds and merges all three firmware images and deploys `docs/` + manifests (`manifest.json`, `manifest-c6-companion.json`, `manifest-c3-companion.json`) + the downloadable `.bin` files + `versions.json` (the version list, including mirrored GitHub Releases) to GitHub Pages on pushes to `master`/`develop`, version tags and releases (enable *Settings → Pages → Source: GitHub Actions* in your repository). Older releases that only contain the ESP32-C6 Standalone binary remain selectable for that firmware.
+- **Configure runtime settings (NVS)**: Write the settings directly to the NVS partition (`0x9000`) via USB flash (without touching `zb_storage` Zigbee pairings; the page also checks that the connected chip matches the selected firmware) or over the serial console (`CFG SET` / `CFG GET` / `CFG REBOOT`).
 - **Flash a local build**: Select your `build/ha_valve_regulator.bin` (offset `0x10000`), a merged binary (`0x0`), or the 3-part ESP-IDF build (`bootloader.bin`, `partition-table.bin`, `ha_valve_regulator.bin`).
 - **Live Serial Logs**: Connect over USB (`115200` baud), reset the board from the browser, filter by log level (`E`/`W`/`I`/`D`) or text, copy/download `.log` files, and copy newly discovered Zigbee TRV `ieee` addresses with one click.
 
@@ -215,6 +227,8 @@ Then open `http://localhost:8080`.
   - `main/` — ESP32-C6 Zigbee coordinator firmware (Standalone + Companion UART bridge).
   - `components/valve_common/` — Shared pure-C99 config parser (`config_parser.c`), NDJSON UART protocol (`uart_proto.c`), and `jsmn.h`.
   - `companion_c3/` — Standalone ESP-IDF project for the optional ESP32-C3 Wi-Fi/Web companion.
+  - `docs/` — Web Flasher (GitHub Pages) for the three firmware variants.
+  - `.github/scripts/` — Shared build/merge (`build_target.sh`) and manifest/Pages/release assembly (`fw_assets.py`) used by the workflows.
   - `test/host/` — Off-target host unit tests for `config_parser` and `uart_proto`.
 
 - **Tunable settings**: exposed via `idf.py menuconfig` under *Valve Regulator Configuration* (defined in `main/Kconfig.projbuild`) and *Valve Companion (ESP32-C3) Configuration* (defined in `companion_c3/main/Kconfig.projbuild`). Key C6 options:
@@ -247,8 +261,8 @@ Then open `http://localhost:8080`.
   ```
 - **CI & Releases**:
   - `.github/workflows/ci.yml` runs all three firmware builds (`esp32c6` standalone — uploading `firmware-esp32c6`, `esp32c6` companion, and `esp32c3` web companion), host unit tests, and `clang-format` on every push and pull request.
-  - `.github/workflows/release.yml` attaches the merged and individual `.bin` files, `manifest.json`, and `SHA256SUMS.txt` to GitHub Releases whenever a `v*` tag or release is published.
-  - `.github/workflows/pages.yml` deploys the Web Flasher with the latest firmware to GitHub Pages.
+  - `.github/workflows/release.yml` builds all three firmware images (via `.github/scripts/build_target.sh`) and attaches them to GitHub Releases whenever a `v*` tag or release is published: the historical `ha_valve_regulator-esp32c6-merged.bin` (+ `ha_valve_regulator.bin`, `bootloader.bin`, `partition-table.bin`, `manifest.json`) are unchanged, and `ha_valve_regulator-esp32c6-companion-merged.bin` / `ha_valve_regulator-esp32c3-web-companion-merged.bin` (+ their parts and `manifest-c6-companion.json` / `manifest-c3-companion.json`) are added, plus `SHA256SUMS.txt`.
+  - `.github/workflows/pages.yml` builds the same three targets and deploys the Web Flasher with the latest firmware and mirrored releases to GitHub Pages (`.github/scripts/fw_assets.py` generates the manifests and `versions.json`).
 
 ## Initialization Sequence
 

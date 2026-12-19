@@ -7,6 +7,41 @@ const ESP_LOG_RE = /^([EWIDV])\s+\(\d+\)\s+/;
 const UNKNOWN_IEEE_RE = /Update 'ieee' in config with:\s*"([0-9a-fA-F]{16})"/;
 const ANNOUNCED_IEEE_RE = /Device announced:\s*(0x[0-9a-fA-F]+)\s*\(IEEE:\s*([0-9a-fA-F]{16})\)/;
 
+// Firmware targets selectable from the Install tab. `config` describes which runtime
+// settings (stored in the NVS namespace "app_cfg" at 0x9000) the firmware understands;
+// `null` means the firmware needs no Wi-Fi/URL configuration at all.
+const TARGETS = {
+  "c6-standalone": {
+    label: "ESP32-C6 \u2014 Standalone",
+    chip: "ESP32-C6",
+    description:
+      "Single-board setup: connects to Wi-Fi at boot, downloads config.json from your URL, then runs Zigbee only.",
+    config: { url: true },
+    defaultName: "ESP32-C6-ZIGBEE",
+    resetsAppData: false,
+  },
+  "c6-companion": {
+    label: "ESP32-C6 \u2014 Companion (UART)",
+    chip: "ESP32-C6",
+    description:
+      "Zigbee-only coordinator driven by an ESP32-C3 Web Companion over UART. No Wi-Fi or URL configuration.",
+    config: null,
+    defaultName: "",
+    resetsAppData: false,
+  },
+  "c3-companion": {
+    label: "ESP32-C3 \u2014 Web Companion",
+    chip: "ESP32-C3",
+    description:
+      "Always-on Wi-Fi Web UI and REST API for the ESP32-C6 Companion. Needs Wi-Fi credentials and an optional device name.",
+    config: { url: false },
+    defaultName: "VALVE_WEB_C3",
+    resetsAppData: true,
+  },
+};
+const DEFAULT_TARGET_ID = "c6-standalone";
+const TARGET_STORAGE_KEY = "fw-target";
+
 // Conditional Popover API polyfill for older browsers
 if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
   import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
@@ -129,7 +164,10 @@ if (!serialSupported) {
   }
 }
 
-// ── Firmware Version Selector & Hosted Manifest Loader ────────────────────
+// ── Target, Firmware Version Selector & Hosted Manifest Loader ───────────
+const targetSelect = document.getElementById("target-select");
+const targetDescEl = document.getElementById("target-desc");
+const nextConfigureBtn = document.getElementById("next-configure-btn");
 const versionSelect = document.getElementById("version-select");
 const versionChannelEl = document.getElementById("version-channel");
 const versionMetaEl = document.getElementById("version-meta");
@@ -144,6 +182,13 @@ const espInstallBtn = document.getElementById("esp-install-btn");
 const hostedDownloadLink = document.getElementById("hosted-download-link");
 
 let availableVersions = [];
+let versionsLoaded = false;
+let visibleVersions = []; // [{ entry, build }] for the selected target
+let currentTargetId = DEFAULT_TARGET_ID;
+
+function getTarget() {
+  return TARGETS[currentTargetId];
+}
 
 function normalizeRelativeUrl(path) {
   if (!path) return "";
@@ -153,14 +198,27 @@ function normalizeRelativeUrl(path) {
   return `./${path}`;
 }
 
+// Returns { manifest, binary } for the target, or null when the version does not ship it.
+function targetBuildFor(entry, targetId) {
+  if (entry.targets && typeof entry.targets === "object") {
+    return entry.targets[targetId] || null;
+  }
+  // Legacy catalog entries (before multi-target support) only describe the ESP32-C6 Standalone build.
+  if (targetId === "c6-standalone" && entry.manifest) {
+    return { manifest: entry.manifest, binary: entry.binary };
+  }
+  return null;
+}
+
 function applySelectedVersion(index) {
-  const entry = availableVersions[index];
-  if (!entry) return;
+  const selected = visibleVersions[index];
+  if (!selected) return;
+  const { entry, build } = selected;
 
-  espInstallBtn.setAttribute("manifest", normalizeRelativeUrl(entry.manifest));
+  espInstallBtn.setAttribute("manifest", normalizeRelativeUrl(build.manifest));
 
-  if (entry.binary) {
-    hostedDownloadLink.href = normalizeRelativeUrl(entry.binary);
+  if (build.binary) {
+    hostedDownloadLink.href = normalizeRelativeUrl(build.binary);
     hostedDownloadLink.hidden = false;
   } else {
     hostedDownloadLink.hidden = true;
@@ -196,6 +254,48 @@ openLocalFlashBtn.addEventListener("click", () => {
   localFlashDetails.scrollIntoView({ behavior: "smooth", block: "nearest" });
 });
 
+function renderVersions() {
+  if (!versionsLoaded) return;
+  const target = getTarget();
+
+  visibleVersions = availableVersions
+    .map((entry) => ({ entry, build: targetBuildFor(entry, currentTargetId) }))
+    .filter((v) => v.build);
+
+  if (visibleVersions.length > 0) {
+    versionSelect.replaceChildren();
+    visibleVersions.forEach(({ entry }, idx) => {
+      const opt = document.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = entry.label || entry.id;
+      versionSelect.appendChild(opt);
+    });
+    versionSelect.disabled = false;
+    hostedStatusEl.hidden = true;
+    hostedEmptyActions.hidden = true;
+    hostedInstallWrap.hidden = false;
+    applySelectedVersion(0);
+    return;
+  }
+
+  // No hosted binaries for this target (e.g. local docs/ preview or older releases)
+  versionSelect.replaceChildren();
+  const emptyOpt = document.createElement("option");
+  emptyOpt.value = "";
+  emptyOpt.textContent = "No hosted firmware builds found";
+  versionSelect.appendChild(emptyOpt);
+  versionSelect.disabled = true;
+  versionChannelEl.hidden = true;
+  versionMetaEl.hidden = true;
+  hostedInstallWrap.hidden = true;
+  hostedStatusEl.textContent =
+    availableVersions.length > 0
+      ? `No hosted build of ${target.label} is published yet. Pick another firmware, or flash a local build with the advanced local flasher below.`
+      : "Hosted firmware binaries are published by GitHub Pages CI. To flash a local build now, open the advanced local flasher below.";
+  hostedStatusEl.hidden = false;
+  hostedEmptyActions.hidden = false;
+}
+
 async function loadHostedVersions() {
   // 1. Try multi-version catalog generated by GitHub Pages CI
   try {
@@ -210,7 +310,7 @@ async function loadHostedVersions() {
     // Fall through to manifest.json
   }
 
-  // 2. Fallback: single manifest.json
+  // 2. Fallback: single manifest.json (ESP32-C6 Standalone, pre multi-target layout)
   if (availableVersions.length === 0) {
     try {
       const res = await fetch("./manifest.json", { cache: "no-store" });
@@ -238,37 +338,27 @@ async function loadHostedVersions() {
     }
   }
 
-  if (availableVersions.length > 0) {
-    versionSelect.replaceChildren();
-    availableVersions.forEach((ver, idx) => {
-      const opt = document.createElement("option");
-      opt.value = String(idx);
-      opt.textContent = ver.label || ver.id;
-      versionSelect.appendChild(opt);
-    });
-    versionSelect.disabled = false;
-    hostedStatusEl.hidden = true;
-    hostedEmptyActions.hidden = true;
-    hostedInstallWrap.hidden = false;
-    applySelectedVersion(0);
-    return;
-  }
-
-  // 3. No hosted binaries found (e.g. local docs/ preview)
-  versionSelect.replaceChildren();
-  const emptyOpt = document.createElement("option");
-  emptyOpt.value = "";
-  emptyOpt.textContent = "No hosted firmware builds found";
-  versionSelect.appendChild(emptyOpt);
-  versionSelect.disabled = true;
-  versionChannelEl.hidden = true;
-  versionMetaEl.hidden = true;
-  hostedInstallWrap.hidden = true;
-  hostedStatusEl.textContent =
-    "Hosted firmware binaries are published by GitHub Pages CI. To flash a local build now, open the advanced local flasher below.";
-  hostedStatusEl.hidden = false;
-  hostedEmptyActions.hidden = false;
+  versionsLoaded = true;
+  renderVersions();
 }
+
+function setCurrentTarget(targetId, { persist = true } = {}) {
+  currentTargetId = TARGETS[targetId] ? targetId : DEFAULT_TARGET_ID;
+  const target = getTarget();
+  targetSelect.value = currentTargetId;
+  targetDescEl.textContent = target.description;
+  if (persist) {
+    try {
+      localStorage.setItem(TARGET_STORAGE_KEY, currentTargetId);
+    } catch {
+      // Storage unavailable; selection just isn't remembered
+    }
+  }
+  renderVersions();
+  updateConfigureUI();
+}
+
+targetSelect.addEventListener("change", () => setCurrentTarget(targetSelect.value));
 
 loadHostedVersions();
 
@@ -667,7 +757,7 @@ logDownloadBtn.addEventListener("click", () => {
   const link = document.createElement("a");
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   link.href = url;
-  link.download = `esp32c6-zigbee-${stamp}.log`;
+  link.download = `esp32-zigbee-${stamp}.log`;
   link.click();
   URL.revokeObjectURL(url);
 });
@@ -800,6 +890,7 @@ async function flashImagesWithEsptool({
   parts,
   baudrate,
   eraseAll = false,
+  expectedChip = null,
   onStatus,
   onProgress,
   onConsole,
@@ -834,6 +925,11 @@ async function flashImagesWithEsptool({
     onStatus?.("Connecting to bootloader…");
     const chip = await esploader.main();
     onConsole?.(`\nDetected chip: ${chip}\n`);
+    if (expectedChip && !String(chip).toUpperCase().includes(expectedChip)) {
+      throw new Error(
+        `Connected chip "${chip}" does not match the selected firmware (${expectedChip}). Select the right firmware in the Install tab.`,
+      );
+    }
 
     const totalBytes = parts.reduce((sum, p) => sum + p.data.length, 0);
     const completedBefore = new Array(parts.length).fill(0);
@@ -858,7 +954,7 @@ async function flashImagesWithEsptool({
     });
 
     onProgress?.(100, "done", totalBytes, totalBytes);
-    onStatus?.("Resetting ESP32-C6…");
+    onStatus?.("Resetting device…");
     await esploader.after("hard_reset");
   } finally {
     await transport.disconnect().catch(() => {});
@@ -925,6 +1021,10 @@ flashForm.addEventListener("submit", async (event) => {
 
 // ── Device Configuration (NVS + Serial Console) ───────────────────────────
 const nvsForm = document.getElementById("nvs-config-form");
+const cfgTargetLine = document.getElementById("cfg-target-line");
+const cfgNoneNote = document.getElementById("cfg-none-note");
+const cfgUrlField = document.getElementById("cfg-url-field");
+const nvsC3Warning = document.getElementById("nvs-c3-warning");
 const cfgSsidInput = document.getElementById("cfg-ssid");
 const cfgPassInput = document.getElementById("cfg-pass");
 const cfgPassToggle = document.getElementById("cfg-pass-toggle");
@@ -939,6 +1039,28 @@ const nvsDownloadBtn = document.getElementById("nvs-download-btn");
 
 if (!serialSupported) {
   nvsFlashBtn.disabled = true;
+}
+
+// Adapts the Configure tab (fields, hints) to the selected firmware.
+function updateConfigureUI() {
+  const target = getTarget();
+  const hasForm = Boolean(target.config);
+
+  cfgTargetLine.textContent = `Selected firmware: ${target.label}. Change it in the Install tab.`;
+  cfgNoneNote.hidden = hasForm;
+  nvsForm.hidden = !hasForm;
+  nextConfigureBtn.hidden = !hasForm;
+  clearNvsError();
+  setNvsStatus("");
+
+  if (!hasForm) return;
+
+  const needsUrl = Boolean(target.config.url);
+  cfgUrlField.hidden = !needsUrl;
+  cfgUrlInput.disabled = !needsUrl;
+  cfgUrlInput.required = needsUrl;
+  cfgNameInput.placeholder = target.defaultName;
+  nvsC3Warning.hidden = !target.resetsAppData;
 }
 
 cfgPassToggle.addEventListener("click", () => {
@@ -965,11 +1087,17 @@ function setNvsStatus(msg) {
 }
 
 function collectAndValidateAppConfig() {
+  const target = getTarget();
+  if (!target.config) {
+    throw new Error(`${target.label} does not need any NVS configuration.`);
+  }
+
   const utf8 = new TextEncoder();
   const wifiSsid = cfgSsidInput.value.trim();
   const wifiPass = cfgPassInput.value;
-  const baseUrl = cfgUrlInput.value.trim().replace(/\/+$/, "");
-  const deviceName = cfgNameInput.value.trim() || "ESP32-C6-ZIGBEE";
+  const needsUrl = Boolean(target.config.url);
+  const baseUrl = needsUrl ? cfgUrlInput.value.trim().replace(/\/+$/, "") : "";
+  const deviceName = cfgNameInput.value.trim() || target.defaultName;
 
   if (!wifiSsid) {
     cfgSsidInput.focus();
@@ -983,13 +1111,15 @@ function collectAndValidateAppConfig() {
     cfgPassInput.focus();
     throw new Error("Wi-Fi password must be 64 bytes or fewer.");
   }
-  if (!baseUrl || !/^https?:\/\/.+/i.test(baseUrl)) {
-    cfgUrlInput.focus();
-    throw new Error("Enter a valid Base URL starting with http:// or https://.");
-  }
-  if (utf8.encode(baseUrl).length > 191) {
-    cfgUrlInput.focus();
-    throw new Error("Base URL must be 191 bytes or fewer.");
+  if (needsUrl) {
+    if (!baseUrl || !/^https?:\/\/.+/i.test(baseUrl)) {
+      cfgUrlInput.focus();
+      throw new Error("Enter a valid Base URL starting with http:// or https://.");
+    }
+    if (utf8.encode(baseUrl).length > 191) {
+      cfgUrlInput.focus();
+      throw new Error("Base URL must be 191 bytes or fewer.");
+    }
   }
   if (utf8.encode(deviceName).length > 31) {
     cfgNameInput.focus();
@@ -1009,6 +1139,7 @@ nvsForm.addEventListener("submit", async (event) => {
     return;
   }
 
+  const target = getTarget();
   let cfg;
   try {
     cfg = collectAndValidateAppConfig();
@@ -1025,6 +1156,7 @@ nvsForm.addEventListener("submit", async (event) => {
       parts: [{ address: NVS_PARTITION_OFFSET, data: nvsBin, name: "nvs.bin" }],
       baudrate: 460800,
       eraseAll: false,
+      expectedChip: target.chip,
       onStatus: setNvsStatus,
       onProgress: (pct, name) => {
         if (name !== "done") {
@@ -1032,7 +1164,7 @@ nvsForm.addEventListener("submit", async (event) => {
         }
       },
     });
-    setNvsStatus("Config saved to NVS (0x9000) and ESP32-C6 reset. Open Serial Logs to verify.");
+    setNvsStatus(`Config saved to NVS (0x9000) and ${target.chip} reset. Open Serial Logs to verify.`);
   } catch (err) {
     if (err && err.name === "NotFoundError") {
       setNvsStatus("Port selection cancelled.");
@@ -1065,6 +1197,7 @@ nvsSerialSendBtn.addEventListener("click", async () => {
   clearNvsError();
   setNvsStatus("");
 
+  const target = getTarget();
   let cfg;
   try {
     cfg = collectAndValidateAppConfig();
@@ -1073,20 +1206,21 @@ nvsSerialSendBtn.addEventListener("click", async () => {
     return;
   }
 
-  if (/[\r\n]/.test(cfg.wifiPass)) {
-    showNvsError("Password cannot contain newline characters for serial transfer.");
+  const unsafe = /[\r\n]/;
+  if (unsafe.test(cfg.wifiPass) || unsafe.test(cfg.wifiSsid) || unsafe.test(cfg.deviceName)) {
+    showNvsError("Values cannot contain newline characters for serial transfer.");
     return;
   }
 
+  const lines = [`CFG SET ssid=${cfg.wifiSsid}`, `CFG SET pass=${cfg.wifiPass}`];
+  if (target.config.url) {
+    lines.push(`CFG SET url=${cfg.baseUrl}`);
+  }
+  lines.push(`CFG SET name=${cfg.deviceName}`, "CFG REBOOT");
+
   try {
-    await writeSerialLines([
-      `CFG SET ssid=${cfg.wifiSsid}`,
-      `CFG SET pass=${cfg.wifiPass}`,
-      `CFG SET url=${cfg.baseUrl}`,
-      `CFG SET name=${cfg.deviceName}`,
-      "CFG REBOOT",
-    ]);
-    setNvsStatus("Sent CFG SET commands and rebooted ESP32-C6. Check Serial Logs.");
+    await writeSerialLines(lines);
+    setNvsStatus(`Sent CFG SET commands and rebooted ${target.chip}. Check Serial Logs.`);
   } catch (err) {
     showNvsError(err?.message || String(err));
   }
@@ -1123,3 +1257,13 @@ nvsDownloadBtn.addEventListener("click", () => {
   URL.revokeObjectURL(url);
   setNvsStatus("Downloaded 24 KB NVS partition image (flash at offset 0x9000).");
 });
+
+// ── Initial target (remembered selection, falls back to ESP32-C6 Standalone) ──
+let initialTargetId = DEFAULT_TARGET_ID;
+try {
+  const saved = localStorage.getItem(TARGET_STORAGE_KEY);
+  if (saved && TARGETS[saved]) initialTargetId = saved;
+} catch {
+  // Storage unavailable
+}
+setCurrentTarget(initialTargetId, { persist: false });
