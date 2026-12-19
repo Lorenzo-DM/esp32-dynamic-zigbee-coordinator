@@ -27,6 +27,56 @@ extern const char _binary_index_html_end[];
 
 // ── Small helpers ──────────────────────────────────────────────────────────
 
+static void escape_json_string(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    size_t pos = 0;
+    if (src) {
+        for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+            const char *esc = NULL;
+            char hex[7];
+            switch (*p) {
+                case '"':
+                    esc = "\\\"";
+                    break;
+                case '\\':
+                    esc = "\\\\";
+                    break;
+                case '\b':
+                    esc = "\\b";
+                    break;
+                case '\f':
+                    esc = "\\f";
+                    break;
+                case '\n':
+                    esc = "\\n";
+                    break;
+                case '\r':
+                    esc = "\\r";
+                    break;
+                case '\t':
+                    esc = "\\t";
+                    break;
+                default:
+                    if (*p < 0x20) {
+                        snprintf(hex, sizeof(hex), "\\u%04x", (unsigned int)*p);
+                        esc = hex;
+                    }
+                    break;
+            }
+            if (esc) {
+                size_t n = strlen(esc);
+                if (pos + n >= dst_cap) break;
+                memcpy(dst + pos, esc, n);
+                pos += n;
+            } else {
+                if (pos + 1 >= dst_cap) break;
+                dst[pos++] = (char)*p;
+            }
+        }
+    }
+    dst[pos] = '\0';
+}
+
 static esp_err_t send_json(httpd_req_t *req, const char *status, const char *body) {
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
@@ -35,42 +85,58 @@ static esp_err_t send_json(httpd_req_t *req, const char *status, const char *bod
 }
 
 static esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *err) {
-    char buf[160];
-    snprintf(buf, sizeof(buf), "{\"ok\":false,\"err\":\"%s\"}", err ? err : "error");
+    char esc[192];
+    escape_json_string(err ? err : "error", esc, sizeof(esc));
+    char buf[256];
+    snprintf(buf, sizeof(buf), "{\"ok\":false,\"err\":\"%s\"}", esc);
     return send_json(req, status, buf);
 }
 
 // Reads the full HTTP request body into a newly allocated NUL-terminated buffer.
-// Returns allocated buffer on success (caller frees), or NULL after sending an HTTP error.
-static char *read_req_body(httpd_req_t *req, size_t max_len, int *out_len) {
-    if (req->content_len <= 0) {
+// On failure, sends an HTTP error response and sets `*out_close = true` when the
+// handler must return ESP_FAIL so esp_http_server closes the socket cleanly
+// (e.g. unread body on 413, receive timeout, or socket error).
+static char *read_req_body(httpd_req_t *req, size_t max_len, int *out_len, bool *out_close) {
+    if (out_close) *out_close = false;
+    if (req->content_len == 0) {
         send_json_error(req, "400 Bad Request", "empty_body");
         return NULL;
     }
-    if ((size_t)req->content_len > max_len) {
+    if (req->content_len > max_len) {
         send_json_error(req, "413 Payload Too Large", "body_too_large");
+        if (out_close) *out_close = true;
         return NULL;
     }
 
-    char *buf = (char *)malloc((size_t)req->content_len + 1);
+    char *buf = (char *)malloc(req->content_len + 1);
     if (!buf) {
         send_json_error(req, "500 Internal Server Error", "oom");
+        if (out_close) *out_close = true;
         return NULL;
     }
 
-    int received = 0;
+    size_t received = 0;
+    int timeouts = 0;
     while (received < req->content_len) {
-        int r = httpd_req_recv(req, buf + received, (size_t)(req->content_len - received));
-        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        int r = httpd_req_recv(req, buf + received, req->content_len - received);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 2) {
+                free(buf);
+                send_json_error(req, "408 Request Timeout", "read_timeout");
+                if (out_close) *out_close = true;
+                return NULL;
+            }
+            continue;
+        }
         if (r <= 0) {
             free(buf);
-            send_json_error(req, "400 Bad Request", "read_failed");
+            if (out_close) *out_close = true;
             return NULL;
         }
-        received += r;
+        received += (size_t)r;
     }
     buf[received] = '\0';
-    if (out_len) *out_len = received;
+    if (out_len) *out_len = (int)received;
     return buf;
 }
 
@@ -96,6 +162,7 @@ static bool tok_i64(const char *json, const jsmntok_t *t, int64_t *out) {
     char tmp[32];
     memcpy(tmp, json + t->start, (size_t)len);
     tmp[len] = '\0';
+    if (tmp[0] != '-' && (tmp[0] < '0' || tmp[0] > '9')) return false;
     char *end = NULL;
     errno = 0;
     long long v = strtoll(tmp, &end, 10);
@@ -198,8 +265,9 @@ static esp_err_t handle_get_config(httpd_req_t *req) {
 
 static esp_err_t handle_put_config(httpd_req_t *req) {
     int len = 0;
-    char *body = read_req_body(req, CONFIG_STORE_MAX_SIZE, &len);
-    if (!body) return ESP_OK;
+    bool close_sock = false;
+    char *body = read_req_body(req, CONFIG_STORE_MAX_SIZE, &len, &close_sock);
+    if (!body) return close_sock ? ESP_FAIL : ESP_OK;
 
     char err_msg[64] = {0};
     if (!config_store_set(body, len, err_msg, sizeof(err_msg))) {
@@ -212,21 +280,23 @@ static esp_err_t handle_put_config(httpd_req_t *req) {
     free(body);
 
     if (synced) {
-        // Trigger a fresh status read in the background so UI immediately sees matched devices.
+        // Refresh cached C6 status synchronously so the UI sees matched devices right away.
         c6_link_refresh_status(NULL, 0);
         return send_json(req, "200 OK", "{\"ok\":true,\"c6_synced\":true}");
     }
 
-    char resp[192];
-    snprintf(resp, sizeof(resp), "{\"ok\":true,\"c6_synced\":false,\"warning\":\"%s\"}",
-             c6_err[0] ? c6_err : "c6_offline");
+    char esc_warn[192];
+    escape_json_string(c6_err[0] ? c6_err : "c6_offline", esc_warn, sizeof(esc_warn));
+    char resp[256];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"c6_synced\":false,\"warning\":\"%s\"}", esc_warn);
     return send_json(req, "200 OK", resp);
 }
 
 static esp_err_t handle_post_permit_join(httpd_req_t *req) {
     int len = 0;
-    char *body = read_req_body(req, 256, &len);
-    if (!body) return ESP_OK;
+    bool close_sock = false;
+    char *body = read_req_body(req, 256, &len, &close_sock);
+    if (!body) return close_sock ? ESP_FAIL : ESP_OK;
 
     jsmntok_t toks[16];
     jsmn_parser p;
@@ -260,13 +330,15 @@ static esp_err_t handle_post_permit_join(httpd_req_t *req) {
     if (!c6_link_permit_join(seconds, err_msg, sizeof(err_msg))) {
         return send_json_error(req, "502 Bad Gateway", err_msg);
     }
+    c6_link_refresh_status(NULL, 0);
     return send_json(req, "200 OK", "{\"ok\":true}");
 }
 
 static esp_err_t handle_post_override(httpd_req_t *req) {
     int len = 0;
-    char *body = read_req_body(req, 256, &len);
-    if (!body) return ESP_OK;
+    bool close_sock = false;
+    char *body = read_req_body(req, 256, &len, &close_sock);
+    if (!body) return close_sock ? ESP_FAIL : ESP_OK;
 
     jsmntok_t toks[24];
     jsmn_parser p;
@@ -340,6 +412,7 @@ static esp_err_t handle_post_override(httpd_req_t *req) {
     if (!c6_link_override(all, all ? NULL : ieee, mode, temp, err_msg, sizeof(err_msg))) {
         return send_json_error(req, "502 Bad Gateway", err_msg);
     }
+    c6_link_refresh_status(NULL, 0);
     return send_json(req, "200 OK", "{\"ok\":true}");
 }
 
@@ -355,6 +428,7 @@ void web_server_start(void) {
     cfg.server_port = CONFIG_COMPANION_HTTP_PORT;
     cfg.stack_size = 6144;
     cfg.max_uri_handlers = 8;
+    cfg.lru_purge_enable = true;
 
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &cfg));

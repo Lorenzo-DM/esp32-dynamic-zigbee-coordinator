@@ -188,7 +188,7 @@
       overscroll-behavior: contain;
     }
     .field { margin-bottom: 0.8rem; }
-    .field label { display: block; font-size: 0.86rem; font-weight: 600; margin-bottom: 0.2rem; }
+    .field label, .field-label { display: block; font-size: 0.86rem; font-weight: 600; margin-bottom: 0.2rem; }
     .field input[type="text"], .field input[type="number"] { width: 100%; }
     .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem; }
     .slot-row {
@@ -257,12 +257,12 @@
     <form id="valve-form">
       <div class="field">
         <label for="f-name">Name</label>
-        <input id="f-name" type="text" maxlength="31" required autofocus>
-        <div class="error-msg">Error: Enter a name (1–31 characters).</div>
+        <input id="f-name" type="text" maxlength="31" pattern=".*\S.*" required autofocus>
+        <div class="error-msg">Error: Enter a non-empty name (1–31 characters).</div>
       </div>
       <div class="field">
         <label for="f-ieee">IEEE Address (16 hex chars or -1 if unknown)</label>
-        <input id="f-ieee" type="text" class="mono" pattern="(-1|(0x)?[0-9a-fA-F:]{16,23})" required>
+        <input id="f-ieee" type="text" class="mono" pattern="(-1|(0x)?([0-9a-fA-F]{16}|([0-9a-fA-F]{2}:){7}[0-9a-fA-F]{2}))" required>
         <div class="error-msg">Error: Enter a 16-digit hex IEEE address (e.g. 00124b002a123456) or -1.</div>
       </div>
       <div class="row2">
@@ -282,7 +282,7 @@
       </div>
       <div class="field">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
-          <label style="margin:0;">High-Temperature Schedule Slots (max 8)</label>
+          <span class="field-label" style="margin:0;">High-Temperature Schedule Slots (max 8)</span>
           <button type="button" id="btn-add-slot">+ Slot</button>
         </div>
         <div id="slot-list"></div>
@@ -297,11 +297,16 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script>
-    const state = { config: { devices: [] }, status: null, editIndex: -1 };
+    const state = { config: { devices: [] }, status: null, editIndex: -1, cardRefs: [] };
     let toastTimer = null;
+    let pollTimer = null;
+    let statusInFlight = false;
 
     const $ = (id) => document.getElementById(id);
     const fmtC = (centi) => (centi === null || centi === undefined) ? '—' : (centi / 100).toFixed(1) + ' °C';
+    const cloneCfg = (cfg) => JSON.parse(JSON.stringify(cfg));
+    const normIeee = (s) => (s || '').replace(/^0x/i, '').replace(/:/g, '').toLowerCase();
+    const isValidIeee = (norm) => /^[0-9a-f]{16}$/.test(norm);
 
     function showToast(msg, isErr = false) {
       const el = $('toast');
@@ -323,17 +328,39 @@
       const cfg = await api('/api/config');
       state.config = Array.isArray(cfg.devices) ? cfg : { devices: [] };
       $('raw-json').value = JSON.stringify(state.config, null, 2);
-      render();
+      rebuildValveCards();
+      renderLiveStatus();
     }
 
     async function loadStatus() {
+      if (statusInFlight) return;
+      statusInFlight = true;
       try {
         state.status = await api('/api/status');
-        render();
+        renderLiveStatus();
       } catch (e) {
         $('subline').textContent = 'Connection error: ' + e.message;
+      } finally {
+        statusInFlight = false;
       }
     }
+
+    function scheduleStatusPoll() {
+      clearTimeout(pollTimer);
+      if (document.hidden) return;
+      pollTimer = setTimeout(async () => {
+        await loadStatus();
+        scheduleStatusPoll();
+      }, 5000);
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        loadStatus().finally(scheduleStatusPoll);
+      } else {
+        clearTimeout(pollTimer);
+      }
+    });
 
     async function saveConfig(newCfg) {
       const body = JSON.stringify(newCfg);
@@ -344,6 +371,7 @@
       });
       state.config = newCfg;
       $('raw-json').value = JSON.stringify(state.config, null, 2);
+      rebuildValveCards();
       if (res.c6_synced) {
         showToast('Configuration saved and synced to C6.');
       } else {
@@ -366,7 +394,130 @@
       }
     }
 
-    function render() {
+    // Rebuilds card DOM only when the configuration changes, so 5s status polls
+    // never wipe custom-temp inputs or steal keyboard focus.
+    function rebuildValveCards() {
+      const grid = $('valve-grid');
+      const devs = state.config.devices || [];
+      $('empty-msg').hidden = devs.length > 0;
+      grid.replaceChildren();
+      state.cardRefs = [];
+
+      devs.forEach((dev, idx) => {
+        const ieeeKey = normIeee(dev.ieee);
+        const canCtrl = Boolean(isValidIeee(ieeeKey) && dev.enabled);
+
+        const card = document.createElement('article');
+        card.className = 'card';
+
+        const head = document.createElement('div');
+        head.className = 'card-head';
+        const titleWrap = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'card-title';
+        title.textContent = dev.name || '(Unnamed)';
+        const ieeeEl = document.createElement('div');
+        ieeeEl.className = 'muted mono';
+        ieeeEl.textContent = dev.ieee || '-1';
+        titleWrap.append(title, ieeeEl);
+
+        const badges = document.createElement('div');
+        badges.className = 'actions';
+        const connB = document.createElement('span');
+        connB.className = 'badge warn';
+        connB.textContent = 'Waiting';
+        badges.append(connB);
+        if (!dev.enabled) {
+          const disB = document.createElement('span');
+          disB.className = 'badge';
+          disB.textContent = 'Disabled';
+          badges.append(disB);
+        }
+        const forcedB = document.createElement('span');
+        forcedB.className = 'badge warn';
+        forcedB.hidden = true;
+        badges.append(forcedB);
+        head.append(titleWrap, badges);
+
+        const temps = document.createElement('div');
+        temps.className = 'temps';
+        const t1 = document.createElement('div');
+        t1.innerHTML = '<div class="muted">Room Temp</div>';
+        const t1v = document.createElement('div');
+        t1v.className = 'temp-val';
+        t1v.textContent = '—';
+        t1.append(t1v);
+
+        const t2 = document.createElement('div');
+        t2.innerHTML = '<div class="muted">Target</div>';
+        const t2v = document.createElement('div');
+        t2v.className = 'temp-val';
+        t2v.textContent = '—';
+        t2.append(t2v);
+        temps.append(t1, t2);
+
+        const cfg = dev.config || {};
+        const slots = (cfg.schedule || []).map((s) => `${s.start}–${s.end}`).join(', ') || 'none';
+        const slotsEl = document.createElement('div');
+        slotsEl.className = 'slots';
+        slotsEl.textContent = `High ${fmtC(cfg.temp_high ?? 2100)} / Low ${fmtC(cfg.temp_low ?? 1600)} · Slots: ${slots}`;
+
+        const ovRow = document.createElement('div');
+        ovRow.className = 'override-row';
+        for (const [label, mode] of [['Auto', 'auto'], ['High', 'high'], ['Low', 'low']]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          b.disabled = !canCtrl;
+          b.addEventListener('click', () => sendOverride({ ieee: ieeeKey, mode }));
+          ovRow.append(b);
+        }
+        const customIn = document.createElement('input');
+        customIn.type = 'number';
+        customIn.min = '5'; customIn.max = '35'; customIn.step = '0.5';
+        customIn.placeholder = '°C';
+        customIn.setAttribute('aria-label', `Custom temperature for ${dev.name || 'valve'}`);
+        customIn.disabled = !canCtrl;
+        const setBtn = document.createElement('button');
+        setBtn.type = 'button';
+        setBtn.textContent = 'Set';
+        setBtn.disabled = !canCtrl;
+        setBtn.addEventListener('click', () => {
+          const val = parseFloat(customIn.value);
+          if (Number.isNaN(val) || val < 5 || val > 35) {
+            showToast('Enter a temperature between 5.0 and 35.0 °C.', true);
+            return;
+          }
+          sendOverride({ ieee: ieeeKey, mode: 'temp', temp: Math.round(val * 100) });
+        });
+        ovRow.append(customIn, setBtn);
+
+        const foot = document.createElement('div');
+        foot.className = 'actions';
+        foot.style.marginTop = '0.7rem';
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.textContent = 'Edit';
+        editBtn.addEventListener('click', () => openValveDialog(idx));
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'danger';
+        delBtn.textContent = 'Remove';
+        delBtn.addEventListener('click', async () => {
+          if (!confirm(`Remove "${dev.name}" from configuration?`)) return;
+          const next = cloneCfg(state.config);
+          next.devices.splice(idx, 1);
+          try { await saveConfig(next); } catch (e) { showToast(e.message, true); }
+        });
+        foot.append(editBtn, delBtn);
+
+        card.append(head, temps, slotsEl, ovRow, foot);
+        grid.append(card);
+        state.cardRefs.push({ dev, idx, ieeeKey, connB, forcedB, localEl: t1v, targetEl: t2v });
+      });
+    }
+
+    function renderLiveStatus() {
       const st = state.status;
       const c3 = st?.c3;
       const c6 = st?.c6;
@@ -415,131 +566,37 @@
         unkList.append(row);
       }
 
-      // Configured valve cards
-      const grid = $('valve-grid');
-      const devs = state.config.devices || [];
-      $('empty-msg').hidden = devs.length > 0;
-      grid.replaceChildren();
-
+      // Match live C6 telemetry strictly by IEEE (or only for matching "-1" + name entries)
       const liveByIeee = new Map();
       for (const d of (c6?.devices || [])) {
-        if (d.ieee && d.ieee !== '-1') liveByIeee.set(d.ieee.toLowerCase(), d);
+        const k = normIeee(d.ieee);
+        if (isValidIeee(k)) liveByIeee.set(k, d);
       }
 
-      devs.forEach((dev, idx) => {
-        const ieeeKey = (dev.ieee || '').replace(/^0x/i, '').replace(/:/g, '').toLowerCase();
-        const live = liveByIeee.get(ieeeKey) || c6?.devices?.[idx] || null;
-
-        const card = document.createElement('article');
-        card.className = 'card';
-
-        const head = document.createElement('div');
-        head.className = 'card-head';
-        const titleWrap = document.createElement('div');
-        const title = document.createElement('div');
-        title.className = 'card-title';
-        title.textContent = dev.name || '(Unnamed)';
-        const ieeeEl = document.createElement('div');
-        ieeeEl.className = 'muted mono';
-        ieeeEl.textContent = dev.ieee || '-1';
-        titleWrap.append(title, ieeeEl);
-
-        const badges = document.createElement('div');
-        badges.className = 'actions';
-        const connB = document.createElement('span');
-        connB.className = 'badge ' + (live?.connected ? 'ok' : 'warn');
-        connB.textContent = live?.connected ? `Connected (${live.short_addr})` : 'Waiting';
-        badges.append(connB);
-        if (!dev.enabled) {
-          const disB = document.createElement('span');
-          disB.className = 'badge';
-          disB.textContent = 'Disabled';
-          badges.append(disB);
-        }
-        if (live?.forced) {
-          const fB = document.createElement('span');
-          fB.className = 'badge warn';
-          fB.textContent = 'Forced ' + fmtC(live.forced);
-          badges.append(fB);
-        }
-        head.append(titleWrap, badges);
-
-        const temps = document.createElement('div');
-        temps.className = 'temps';
-        const t1 = document.createElement('div');
-        t1.innerHTML = '<div class="muted">Room Temp</div>';
-        const t1v = document.createElement('div');
-        t1v.className = 'temp-val';
-        t1v.textContent = fmtC(live?.local_temp);
-        t1.append(t1v);
-
-        const t2 = document.createElement('div');
-        t2.innerHTML = '<div class="muted">Target</div>';
-        const t2v = document.createElement('div');
-        t2v.className = 'temp-val';
-        t2v.textContent = fmtC(live?.target);
-        t2.append(t2v);
-        temps.append(t1, t2);
-
-        const cfg = dev.config || {};
-        const slots = (cfg.schedule || []).map((s) => `${s.start}–${s.end}`).join(', ') || 'none';
-        const slotsEl = document.createElement('div');
-        slotsEl.className = 'slots';
-        slotsEl.textContent = `High ${fmtC(cfg.temp_high ?? 2100)} / Low ${fmtC(cfg.temp_low ?? 1600)} · Slots: ${slots}`;
-
-        const ovRow = document.createElement('div');
-        ovRow.className = 'override-row';
-        const canCtrl = Boolean(ieeeKey && ieeeKey !== '-1' && dev.enabled);
-        for (const [label, mode] of [['Auto', 'auto'], ['High', 'high'], ['Low', 'low']]) {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.textContent = label;
-          b.disabled = !canCtrl;
-          b.addEventListener('click', () => sendOverride({ ieee: ieeeKey, mode }));
-          ovRow.append(b);
-        }
-        const customIn = document.createElement('input');
-        customIn.type = 'number';
-        customIn.min = '5'; customIn.max = '35'; customIn.step = '0.5';
-        customIn.placeholder = '°C';
-        customIn.setAttribute('aria-label', `Custom temperature for ${dev.name || 'valve'}`);
-        customIn.disabled = !canCtrl;
-        const setBtn = document.createElement('button');
-        setBtn.type = 'button';
-        setBtn.textContent = 'Set';
-        setBtn.disabled = !canCtrl;
-        setBtn.addEventListener('click', () => {
-          const val = parseFloat(customIn.value);
-          if (Number.isNaN(val) || val < 5 || val > 35) {
-            showToast('Enter a temperature between 5.0 and 35.0 °C.', true);
-            return;
+      for (const ref of state.cardRefs) {
+        let live = null;
+        if (isValidIeee(ref.ieeeKey)) {
+          live = liveByIeee.get(ref.ieeeKey) || null;
+        } else {
+          const cand = c6?.devices?.[ref.idx];
+          if (cand && cand.ieee === '-1' && cand.name === ref.dev.name) {
+            live = cand;
           }
-          sendOverride({ ieee: ieeeKey, mode: 'temp', temp: Math.round(val * 100) });
-        });
-        ovRow.append(customIn, setBtn);
+        }
 
-        const foot = document.createElement('div');
-        foot.className = 'actions';
-        foot.style.marginTop = '0.7rem';
-        const editBtn = document.createElement('button');
-        editBtn.type = 'button';
-        editBtn.textContent = 'Edit';
-        editBtn.addEventListener('click', () => openValveDialog(idx));
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'danger';
-        delBtn.textContent = 'Remove';
-        delBtn.addEventListener('click', async () => {
-          if (!confirm(`Remove "${dev.name}" from configuration?`)) return;
-          const next = structuredClone(state.config);
-          next.devices.splice(idx, 1);
-          try { await saveConfig(next); } catch (e) { showToast(e.message, true); }
-        });
-        foot.append(editBtn, delBtn);
+        ref.connB.className = 'badge ' + (live?.connected ? 'ok' : 'warn');
+        ref.connB.textContent = live?.connected ? `Connected (${live.short_addr})` : 'Waiting';
 
-        card.append(head, temps, slotsEl, ovRow, foot);
-        grid.append(card);
-      });
+        if (live?.forced) {
+          ref.forcedB.hidden = false;
+          ref.forcedB.textContent = 'Forced ' + fmtC(live.forced);
+        } else {
+          ref.forcedB.hidden = true;
+        }
+
+        ref.localEl.textContent = fmtC(live?.local_temp);
+        ref.targetEl.textContent = fmtC(live?.target);
+      }
     }
 
     // ── Valve editor dialog ────────────────────────────────────────────────
@@ -570,6 +627,7 @@
         return;
       }
       state.editIndex = index;
+      $('valve-form').reset();
       const dev = index >= 0 ? state.config.devices[index] : null;
       $('dlg-title').textContent = dev ? 'Edit Valve' : 'Add Valve';
       $('f-name').value = dev?.name || '';
@@ -593,6 +651,11 @@
     $('valve-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!e.target.reportValidity()) return;
+      const name = $('f-name').value.trim();
+      if (!name) {
+        showToast('Enter a non-empty valve name.', true);
+        return;
+      }
       const slots = [];
       for (const row of $('slot-list').children) {
         const inputs = row.querySelectorAll('input[type="time"]');
@@ -601,7 +664,7 @@
         }
       }
       const entry = {
-        name: $('f-name').value.trim(),
+        name,
         ieee: $('f-ieee').value.trim(),
         enabled: $('f-enabled').checked,
         config: {
@@ -610,7 +673,7 @@
           schedule: slots
         }
       };
-      const next = structuredClone(state.config);
+      const next = cloneCfg(state.config);
       if (!Array.isArray(next.devices)) next.devices = [];
       if (state.editIndex >= 0) next.devices[state.editIndex] = entry;
       else next.devices.push(entry);
@@ -656,17 +719,22 @@
 
     $('btn-reload-raw').addEventListener('click', () => loadConfig().catch((e) => showToast(e.message, true)));
     $('btn-save-raw').addEventListener('click', async () => {
+      let parsed;
       try {
-        const parsed = JSON.parse($('raw-json').value);
-        await saveConfig(parsed);
+        parsed = JSON.parse($('raw-json').value);
       } catch (e) {
         showToast('Invalid JSON: ' + e.message, true);
+        return;
+      }
+      try {
+        await saveConfig(parsed);
+      } catch (e) {
+        showToast('Save failed: ' + e.message, true);
       }
     });
 
     loadConfig().catch((e) => showToast('Failed to load config: ' + e.message, true));
-    loadStatus();
-    setInterval(loadStatus, 5000);
+    loadStatus().finally(scheduleStatusPoll);
   </script>
 </body>
 </html>

@@ -39,8 +39,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "Wi-Fi connected! Web UI: http://" IPSTR "/ (port %d)",
+#if CONFIG_COMPANION_HTTP_PORT == 80
+        ESP_LOGI(TAG, "Wi-Fi connected! Web UI: http://" IPSTR "/", IP2STR(&ev->ip_info.ip));
+#else
+        ESP_LOGI(TAG, "Wi-Fi connected! Web UI: http://" IPSTR ":%d/",
                  IP2STR(&ev->ip_info.ip), CONFIG_COMPANION_HTTP_PORT);
+#endif
+        // Trigger an immediate SNTP poll instead of waiting through initial DNS backoff.
+        if (esp_sntp_enabled()) esp_sntp_restart();
     }
 }
 
@@ -74,9 +80,6 @@ static void wifi_init_sta(void) {
 }
 
 static void sntp_init_clock(void) {
-    setenv("TZ", CONFIG_COMPANION_TIMEZONE, 1);
-    tzset();
-
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, CONFIG_COMPANION_NTP_SERVER);
     esp_sntp_set_time_sync_notification_cb(sntp_sync_cb);
@@ -87,6 +90,10 @@ void app_main(void) {
     ESP_LOGI(TAG, "=============================================");
     ESP_LOGI(TAG, " ZIGBEE VALVE WEB COMPANION - ESP32-C3");
     ESP_LOGI(TAG, "=============================================");
+
+    // Configure TZ before spawning any tasks that call localtime_r().
+    setenv("TZ", CONFIG_COMPANION_TIMEZONE, 1);
+    tzset();
 
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {

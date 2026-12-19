@@ -20,7 +20,7 @@ static const char *TAG = "C6_LINK";
 
 #define UART_RX_DRIVER_BUF (UART_PROTO_MAX_LINE * 2)
 #define UART_TX_DRIVER_BUF 2048
-#define CMD_ACK_TIMEOUT_MS 3000
+#define CMD_ACK_TIMEOUT_MS 5000
 #define C6_ONLINE_TIMEOUT_MS 90000LL
 
 #define SYNC_BIT_HELLO (1U << 0)
@@ -95,7 +95,20 @@ static bool send_frame_and_wait(uint32_t id, int frame_len, bool expect_status, 
         return false;
     }
 
-    bool got = (xSemaphoreTake(s_ack_sem, pdMS_TO_TICKS(CMD_ACK_TIMEOUT_MS)) == pdTRUE);
+    int64_t deadline = now_ms() + CMD_ACK_TIMEOUT_MS;
+    bool got = false;
+    while (1) {
+        int64_t rem = deadline - now_ms();
+        if (rem <= 0) break;
+        if (xSemaphoreTake(s_ack_sem, pdMS_TO_TICKS((uint32_t)rem)) != pdTRUE) break;
+        xSemaphoreTake(s_link_mutex, portMAX_DELAY);
+        bool done = s_ack_received;
+        xSemaphoreGive(s_link_mutex);
+        if (done) {
+            got = true;
+            break;
+        }
+    }
 
     xSemaphoreTake(s_link_mutex, portMAX_DELAY);
     s_pending_id = 0;
@@ -202,7 +215,6 @@ static void handle_c6_message(const char *line, int len, uart_msg_t *msg) {
     }
 
     int64_t rx_ms = now_ms();
-    bool wake_waiter = false;
     bool trigger_hello = false;
 
     xSemaphoreTake(s_link_mutex, portMAX_DELAY);
@@ -215,26 +227,17 @@ static void handle_c6_message(const char *line, int len, uart_msg_t *msg) {
                 s_ack_ok = msg->data.ack.ok;
                 strncpy(s_ack_err, msg->data.ack.err, sizeof(s_ack_err) - 1);
                 s_ack_err[sizeof(s_ack_err) - 1] = '\0';
-                wake_waiter = true;
+                // Give binary semaphore while holding s_link_mutex (non-blocking) to avoid wakeup races.
+                xSemaphoreGive(s_ack_sem);
             }
             break;
 
         case UART_MSG_HELLO:
-            ESP_LOGI(TAG, "C6 HELLO (proto=%d pan=0x%04x ch=%u has_cfg=%d time_valid=%d)",
-                     msg->data.hello.proto, (unsigned int)msg->data.hello.pan_id,
-                     (unsigned int)msg->data.hello.channel,
-                     msg->data.hello.has_config, msg->data.hello.time_valid);
             trigger_hello = true;
             break;
 
-        case UART_MSG_EVENT: {
-            char ieee_str[17];
-            config_format_ieee(msg->data.event.ieee, ieee_str);
-            ESP_LOGI(TAG, "C6 event device_joined: ieee=%s short=0x%04x matched=%d name='%s'",
-                     ieee_str, (unsigned int)msg->data.event.short_addr,
-                     msg->data.event.matched, msg->data.event.name);
+        case UART_MSG_EVENT:
             break;
-        }
 
         case UART_MSG_STATUS:
             s_last_status = msg->data.status;
@@ -243,7 +246,7 @@ static void handle_c6_message(const char *line, int len, uart_msg_t *msg) {
                 s_ack_received = true;
                 s_ack_ok = true;
                 s_ack_err[0] = '\0';
-                wake_waiter = true;
+                xSemaphoreGive(s_ack_sem);
             }
             break;
 
@@ -252,7 +255,19 @@ static void handle_c6_message(const char *line, int len, uart_msg_t *msg) {
     }
     xSemaphoreGive(s_link_mutex);
 
-    if (wake_waiter) xSemaphoreGive(s_ack_sem);
+    if (msg->type == UART_MSG_HELLO) {
+        ESP_LOGI(TAG, "C6 HELLO (proto=%d pan=0x%04x ch=%u has_cfg=%d time_valid=%d)",
+                 msg->data.hello.proto, (unsigned int)msg->data.hello.pan_id,
+                 (unsigned int)msg->data.hello.channel,
+                 msg->data.hello.has_config, msg->data.hello.time_valid);
+    } else if (msg->type == UART_MSG_EVENT) {
+        char ieee_str[17];
+        config_format_ieee(msg->data.event.ieee, ieee_str);
+        ESP_LOGI(TAG, "C6 event device_joined: ieee=%s short=0x%04x matched=%d name='%s'",
+                 ieee_str, (unsigned int)msg->data.event.short_addr,
+                 msg->data.event.matched, msg->data.event.name);
+    }
+
     if (trigger_hello && s_sync_task) xTaskNotify(s_sync_task, SYNC_BIT_HELLO, eSetBits);
 }
 
@@ -323,11 +338,7 @@ static void push_stored_config(char *cfg_buf, size_t cfg_cap) {
 
 static void c6_sync_task(void *pvParameters) {
     char *cfg_buf = (char *)malloc(CONFIG_STORE_MAX_SIZE + 1);
-    if (!cfg_buf) {
-        ESP_LOGE(TAG, "Failed to allocate sync config buffer");
-        vTaskDelete(NULL);
-        return;
-    }
+    configASSERT(cfg_buf != NULL);
 
     const TickType_t periodic_ticks = pdMS_TO_TICKS((uint32_t)CONFIG_COMPANION_TIME_SYNC_MINUTES * 60U * 1000U);
 
@@ -380,6 +391,7 @@ void c6_link_start(void) {
     ESP_LOGI(TAG, "UART%d link ready (TX=%d RX=%d baud=%d)",
              (int)port, CONFIG_COMPANION_UART_TX_GPIO, CONFIG_COMPANION_UART_RX_GPIO, CONFIG_COMPANION_UART_BAUD);
 
-    configASSERT(xTaskCreate(c6_rx_task, "c6_rx", 6144, NULL, 5, NULL) == pdPASS);
+    // Create c6_sync_task before c6_rx_task so s_sync_task is valid before any HELLO arrives.
     configASSERT(xTaskCreate(c6_sync_task, "c6_sync", 4096, NULL, 4, &s_sync_task) == pdPASS);
+    configASSERT(xTaskCreate(c6_rx_task, "c6_rx", 6144, NULL, 5, NULL) == pdPASS);
 }

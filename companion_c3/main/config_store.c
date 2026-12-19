@@ -5,6 +5,7 @@
 
 #include "config_store.h"
 #include "config_parser.h"
+#include "uart_proto.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -54,6 +55,10 @@ void config_store_init(void) {
                     set_default_locked();
                 }
                 free(tmp);
+            } else {
+                ESP_LOGW(TAG, "Failed reading NVS config blob (%s); falling back to empty config",
+                         esp_err_to_name(err));
+                set_default_locked();
             }
         }
         nvs_close(h);
@@ -87,13 +92,19 @@ bool config_store_set(const char *json, int len, char *err_buf, size_t err_len) 
     }
 
     device_config_t *tmp = (device_config_t *)calloc(MAX_DEVICES, sizeof(device_config_t));
-    if (!tmp) {
+    char *frame_check = (char *)malloc(UART_PROTO_MAX_LINE);
+    if (!tmp || !frame_check) {
+        free(tmp);
+        free(frame_check);
         if (err_buf && err_len > 0) snprintf(err_buf, err_len, "oom");
         return false;
     }
     int count = 0;
-    bool valid = config_parse_json_into(json, len, tmp, MAX_DEVICES, &count);
+    // Validate both schema (config_parse_json_into) and strict single-object UART framing.
+    bool valid = (uart_proto_build_set_config(frame_check, UART_PROTO_MAX_LINE, 1, json, len) > 0) &&
+                 config_parse_json_into(json, len, tmp, MAX_DEVICES, &count);
     free(tmp);
+    free(frame_check);
     if (!valid) {
         if (err_buf && err_len > 0) snprintf(err_buf, err_len, "invalid_config");
         return false;
