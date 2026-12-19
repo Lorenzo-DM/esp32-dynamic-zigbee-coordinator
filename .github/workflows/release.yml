@@ -1,4 +1,4 @@
-name: Release Firmware (ESP32-C6)
+name: Release Firmware (ESP32-C6 / ESP32-C3)
 
 on:
   push:
@@ -20,47 +20,42 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The real secrets.h is gitignored; provide a dummy so the release build compiles.
+      # The real secrets.h files are gitignored; provide dummies so the release builds compile.
       # Users configure Wi-Fi / BASE_URL / DEVICE_NAME at runtime via NVS or serial console.
       - name: Provide dummy secrets
-        run: cp main/secrets.example main/secrets.h
+        run: |
+          cp main/secrets.example main/secrets.h
+          cp companion_c3/main/secrets.example companion_c3/main/secrets.h
 
-      - name: Build and merge ESP32-C6 firmware
+      - name: Build ESP32-C6 Standalone
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: release-v5.3
           target: esp32c6
           path: '.'
-          command: |
-            idf.py set-target esp32c6
-            idf.py build
-            cd build
-            esptool.py --chip esp32c6 merge_bin -o ../ha_valve_regulator-esp32c6-merged.bin @flash_args
+          command: bash .github/scripts/build_target.sh c6-standalone
 
+      - name: Build ESP32-C6 Companion (UART)
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: release-v5.3
+          target: esp32c6
+          path: '.'
+          command: bash .github/scripts/build_target.sh c6-companion
+
+      - name: Build ESP32-C3 Web Companion
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: release-v5.3
+          target: esp32c3
+          path: '.'
+          command: bash .github/scripts/build_target.sh c3-companion
+
+      # Historical ESP32-C6 Standalone asset names are unchanged
+      # (ha_valve_regulator-esp32c6-merged.bin, ha_valve_regulator.bin, bootloader.bin,
+      # partition-table.bin, manifest.json); Companion assets are added alongside.
       - name: Prepare release assets
-        run: |
-          mkdir -p release-assets
-          cp ha_valve_regulator-esp32c6-merged.bin release-assets/
-          cp build/ha_valve_regulator.bin release-assets/
-          cp build/bootloader/bootloader.bin release-assets/
-          cp build/partition_table/partition-table.bin release-assets/
-          fw_version="${GITHUB_REF_NAME#v}"
-          cat > release-assets/manifest.json <<EOF
-          {
-            "name": "Zigbee Valve Regulator Coordinator (ESP32-C6)",
-            "version": "${fw_version}",
-            "new_install_prompt_erase": true,
-            "builds": [
-              {
-                "chipFamily": "ESP32-C6",
-                "parts": [
-                  { "path": "ha_valve_regulator-esp32c6-merged.bin", "offset": 0 }
-                ]
-              }
-            ]
-          }
-          EOF
-          (cd release-assets && sha256sum *.bin > SHA256SUMS.txt)
+        run: python3 .github/scripts/fw_assets.py release
 
       - name: Create or update GitHub Release
         env:

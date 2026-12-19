@@ -116,3 +116,9 @@ XUNIT_RESULT*.xml
 # ESP-IDF config files
 sdkconfig
 sdkconfig.old
+# Multi-target firmware build outputs
+build_c6_companion/
+sdkconfig.c6_companion*
+dist/
+release-assets/
+_site/
