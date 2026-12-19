@@ -97,7 +97,7 @@ static void get_timestamp(char *buf, size_t len) {
 
 // 1. FUNCTION TO SEND TEMPERATURE TO A VALVE
 static void set_temperature(uint16_t zb_short_addr, int16_t setpoint, const char *name) {
-    esp_zb_zcl_write_attr_cmd_t write_req;
+    esp_zb_zcl_write_attr_cmd_t write_req = {0};
     write_req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
     write_req.zcl_basic_cmd.src_endpoint = HA_VALVE_REGULATOR_ENDPOINT;
     write_req.zcl_basic_cmd.dst_endpoint = 1; // Sonoff TRV = endpoint 1
@@ -111,7 +111,7 @@ static void set_temperature(uint16_t zb_short_addr, int16_t setpoint, const char
     // (chrono, button, device-announce handler).
     int16_t setpoint_val = setpoint;
 
-    esp_zb_zcl_attribute_t attr_field;
+    esp_zb_zcl_attribute_t attr_field = {0};
     attr_field.id = ESP_ZB_ZCL_ATTR_THERMOSTAT_OCCUPIED_HEATING_SETPOINT_ID; // 0x0012
     attr_field.data.type = ESP_ZB_ZCL_ATTR_TYPE_S16;
     attr_field.data.value = &setpoint_val;
@@ -227,6 +227,56 @@ void chronothermostat_task(void *pvParameters) {
 }
 
 // 3. ZIGBEE EVENT MANAGEMENT
+
+static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const void *message) {
+    switch (callback_id) {
+        case ESP_ZB_CORE_CMD_WRITE_ATTR_RESP_CB_ID: {
+            const esp_zb_zcl_cmd_write_attr_resp_message_t *resp =
+                (const esp_zb_zcl_cmd_write_attr_resp_message_t *)message;
+            if (!resp) return ESP_ERR_INVALID_ARG;
+            if (resp->info.status != ESP_ZB_ZCL_STATUS_SUCCESS) {
+                ESP_LOGW(TAG, "=> Write attr response from 0x%04x cluster=0x%04x failed: status=0x%02x",
+                         (unsigned int)resp->info.src_address.u.short_addr,
+                         (unsigned int)resp->info.cluster,
+                         (unsigned int)resp->info.status);
+                break;
+            }
+            bool all_ok = true;
+            for (esp_zb_zcl_write_attr_resp_variable_t *v = resp->variables; v != NULL; v = v->next) {
+                if (v->status != ESP_ZB_ZCL_STATUS_SUCCESS) {
+                    all_ok = false;
+                    ESP_LOGW(TAG, "=> Write attr 0x%04x rejected by 0x%04x: status=0x%02x",
+                             (unsigned int)v->attribute_id,
+                             (unsigned int)resp->info.src_address.u.short_addr,
+                             (unsigned int)v->status);
+                }
+            }
+            if (all_ok) {
+                ESP_LOGI(TAG, "=> Write attr ACK from 0x%04x (cluster=0x%04x)",
+                         (unsigned int)resp->info.src_address.u.short_addr,
+                         (unsigned int)resp->info.cluster);
+            }
+            break;
+        }
+        case ESP_ZB_CORE_CMD_DEFAULT_RESP_CB_ID: {
+            const esp_zb_zcl_cmd_default_resp_message_t *resp =
+                (const esp_zb_zcl_cmd_default_resp_message_t *)message;
+            if (!resp) return ESP_ERR_INVALID_ARG;
+            if (resp->status_code != ESP_ZB_ZCL_STATUS_SUCCESS) {
+                ESP_LOGW(TAG, "=> Default resp error from 0x%04x cluster=0x%04x cmd=0x%02x status=0x%02x",
+                         (unsigned int)resp->info.src_address.u.short_addr,
+                         (unsigned int)resp->info.cluster,
+                         (unsigned int)resp->resp_to_cmd,
+                         (unsigned int)resp->status_code);
+            }
+            break;
+        }
+        default:
+            ESP_LOGD(TAG, "Unhandled Zigbee action callback: 0x%x", callback_id);
+            break;
+    }
+    return ESP_OK;
+}
 
 static void bdb_start_top_level_commissioning_cb(uint8_t mode_mask) {
     ESP_ERROR_CHECK(esp_zb_bdb_start_top_level_commissioning(mode_mask));
@@ -444,6 +494,7 @@ static void esp_zb_task(void *pvParameters) {
     };
     esp_zb_ep_list_add_ep(ep_list, cluster_list, ep_cfg);
     esp_zb_device_register(ep_list);
+    esp_zb_core_action_handler_register(zb_action_handler);
 
 #if CONFIG_VALVE_ZB_SCAN_ALL_CHANNELS
     esp_zb_set_primary_network_channel_set(ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK);
