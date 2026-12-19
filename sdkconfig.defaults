@@ -20,7 +20,14 @@ CONFIG_MBEDTLS_KEY_EXCHANGE_ECJPAKE=y
 # end of TLS Key Exchange Methods
 
 CONFIG_MBEDTLS_ECJPAKE_C=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 # end of mbedTLS
+
+#
+# ESP System Settings
+#
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# end of ESP System Settings
 
 #
 # Zboss

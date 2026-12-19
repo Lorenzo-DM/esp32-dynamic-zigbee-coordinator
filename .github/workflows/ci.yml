@@ -20,12 +20,27 @@ jobs:
       - name: Provide dummy secrets
         run: cp main/secrets.example main/secrets.h
 
-      - name: ESP-IDF build
+      - name: ESP-IDF build & merge
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: release-v5.3
           target: esp32c6
           path: '.'
+          command: |
+            idf.py set-target esp32c6
+            idf.py build
+            cd build
+            esptool.py --chip esp32c6 merge_bin -o ../ha_valve_regulator-esp32c6-merged.bin @flash_args
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32c6
+          path: |
+            ha_valve_regulator-esp32c6-merged.bin
+            build/ha_valve_regulator.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
 
   build-c6-companion:
     name: Firmware build (esp32c6 companion UART)

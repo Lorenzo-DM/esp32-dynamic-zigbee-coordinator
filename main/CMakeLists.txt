@@ -2,7 +2,7 @@ set(srcs "ha_valve_regulator.c" "switch_driver.c")
 if(CONFIG_VALVE_MODE_COMPANION)
     list(APPEND srcs "uart_bridge.c")
 else()
-    list(APPEND srcs "config_loader.c")
+    list(APPEND srcs "config_loader.c" "app_config.c")
 endif()
 
 # PRIV_REQUIRES is evaluated during ESP-IDF early expansion (before sdkconfig.cmake

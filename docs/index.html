@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch (_) {}
+  </script>
+  <title>ESP32-C6 Zigbee Coordinator — Web Flasher</title>
+  <meta name="description" content="Install ESP32-C6 Zigbee Valve Regulator Coordinator firmware, configure Wi-Fi/NVS settings, and inspect live serial logs via Web Serial.">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" async src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-title">Zigbee Coordinator</span>
+        <span class="brand-chip">ESP32-C6</span>
+      </div>
+
+      <div class="header-actions">
+        <a
+          class="btn btn-quiet btn-sm"
+          href="https://github.com/Lorenzo-DM/esp32-dynamic-zigbee-coordinator"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          GitHub
+        </a>
+        <button type="button" id="theme-toggle" class="btn btn-quiet btn-sm" aria-label="Toggle color theme">
+          <span class="theme-label-to-dark">Dark</span>
+          <span class="theme-label-to-light">Light</span>
+        </button>
+      </div>
+    </div>
+
+    <nav class="tabs-bar" aria-label="Workspace">
+      <div class="tabs-inner">
+        <div class="tablist" role="tablist" aria-label="Web Flasher sections">
+          <button
+            type="button"
+            role="tab"
+            id="tab-install"
+            class="tab-btn"
+            aria-selected="true"
+            tabindex="0"
+            data-panel="panel-install"
+          >
+            Install
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-configure"
+            class="tab-btn"
+            aria-selected="false"
+            tabindex="-1"
+            data-panel="panel-configure"
+          >
+            Configure
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-logs"
+            class="tab-btn"
+            aria-selected="false"
+            tabindex="-1"
+            data-panel="panel-logs"
+          >
+            <span>Serial Logs</span>
+            <span id="tab-serial-dot" class="tab-dot" aria-hidden="true" hidden></span>
+          </button>
+        </div>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main-content" class="page-main" tabindex="-1">
+    <div id="browser-warning" class="banner banner-warning" role="alert" hidden>
+      <strong>Web Serial unavailable.</strong>
+      <span id="browser-warning-text">
+        Open this page in Chrome, Edge, or Opera on desktop over HTTPS or <code>http://localhost</code> to flash and read serial logs.
+      </span>
+    </div>
+
+    <div class="tab-panels">
+      <!-- ── Panel 1: Install Firmware ──────────────────────────────────── -->
+      <section
+        id="panel-install"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-install"
+      >
+        <div class="panel-body panel-narrow">
+          <div class="panel-head">
+            <h1>Install Firmware</h1>
+            <p class="panel-lead">
+              Connect your ESP32-C6 via USB, choose a firmware release, and flash directly from the browser.
+            </p>
+          </div>
+
+          <div class="surface-block">
+            <div class="field">
+              <div class="label-row">
+                <label for="version-select">Firmware version</label>
+                <span id="version-channel" class="meta-badge" hidden></span>
+              </div>
+              <select id="version-select" name="firmware_version" disabled>
+                <option value="">Loading available versions…</option>
+              </select>
+              <div id="version-meta" class="version-meta" hidden>
+                <span id="version-date" class="muted-text"></span>
+                <a id="version-notes-link" class="inline-link" href="#" target="_blank" rel="noopener noreferrer" hidden>
+                  Release notes
+                </a>
+              </div>
+            </div>
+
+            <p id="hosted-build-status" class="status-note" role="status" aria-live="polite" hidden></p>
+
+            <div id="hosted-empty-actions" class="inline-actions" hidden>
+              <button type="button" id="open-local-flash-btn" class="btn btn-secondary">
+                Flash local .bin file
+              </button>
+            </div>
+
+            <div id="hosted-install-wrap" class="primary-action-stack" hidden>
+              <esp-web-install-button id="esp-install-btn" manifest="./manifest.json">
+                <button slot="activate" type="button" class="btn btn-primary btn-lg btn-full">
+                  Install Firmware
+                </button>
+                <span slot="unsupported" class="muted-text">
+                  Your browser does not support Web Serial.
+                </span>
+                <span slot="not-allowed" class="muted-text">
+                  Web Serial requires HTTPS or localhost.
+                </span>
+              </esp-web-install-button>
+
+              <div class="sub-actions">
+                <a id="hosted-download-link" class="inline-link" href="./firmware/ha_valve_regulator-esp32c6.bin" download>
+                  Download merged .bin
+                </a>
+                <button type="button" class="inline-link-btn" data-goto-tab="tab-configure">
+                  Next: Configure Wi-Fi &rarr;
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <details class="advanced-section" id="local-flash-details">
+            <summary>Advanced: Flash local .bin build</summary>
+            <div class="advanced-body">
+              <p class="hint">
+                Flash binaries compiled locally with <code>idf.py build</code> and custom offsets.
+              </p>
+
+              <form id="local-flash-form" class="field-stack" novalidate>
+                <fieldset class="fieldset">
+                  <legend>Binary layout</legend>
+                  <div class="radio-group">
+                    <label class="radio-option" for="mode-single">
+                      <input type="radio" id="mode-single" name="flash_mode" value="single" checked>
+                      <span>Single file (<code>.bin</code>)</span>
+                    </label>
+                    <label class="radio-option" for="mode-parts">
+                      <input type="radio" id="mode-parts" name="flash_mode" value="parts">
+                      <span>ESP-IDF 3-part build</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <div id="single-file-fields" class="field-stack">
+                  <div class="field">
+                    <label for="file-single">Firmware binary (<code>.bin</code>)</label>
+                    <input type="file" id="file-single" name="file_single" accept=".bin">
+                  </div>
+
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="single-offset-preset">Flash offset</label>
+                      <select id="single-offset-preset" name="offset_preset">
+                        <option value="0x10000" selected>0x10000 — Application</option>
+                        <option value="0x0">0x0 — Merged image</option>
+                        <option value="custom">Custom hex offset</option>
+                      </select>
+                    </div>
+
+                    <div class="field" id="custom-offset-wrap" hidden>
+                      <label for="custom-offset">Custom offset (hex)</label>
+                      <input
+                        type="text"
+                        id="custom-offset"
+                        name="custom_offset"
+                        value="0x10000"
+                        placeholder="0x10000"
+                        pattern="0[xX][0-9a-fA-F]+"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      >
+                    </div>
+                  </div>
+                </div>
+
+                <div id="parts-file-fields" class="field-stack" hidden>
+                  <div class="field">
+                    <label for="file-bootloader">Bootloader (<code>0x0</code>, optional)</label>
+                    <input type="file" id="file-bootloader" name="file_bootloader" accept=".bin">
+                  </div>
+                  <div class="field">
+                    <label for="file-partitions">Partition table (<code>0x8000</code>, optional)</label>
+                    <input type="file" id="file-partitions" name="file_partitions" accept=".bin">
+                  </div>
+                  <div class="field">
+                    <label for="file-app">Application (<code>0x10000</code>, required)</label>
+                    <input type="file" id="file-app" name="file_app" accept=".bin">
+                  </div>
+                </div>
+
+                <div class="field-row">
+                  <div class="field">
+                    <label for="flash-baud">Flash baud rate</label>
+                    <select id="flash-baud" name="flash_baud">
+                      <option value="460800" selected>460800</option>
+                      <option value="115200">115200 (safe)</option>
+                      <option value="921600">921600 (fast)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <label class="checkbox-inline" for="erase-all">
+                  <input type="checkbox" id="erase-all" name="erase_all">
+                  <span>Erase entire flash before writing</span>
+                </label>
+
+                <p id="flash-error" class="field-error" role="alert" hidden></p>
+
+                <button type="submit" id="flash-submit-btn" class="btn btn-secondary btn-full">
+                  Connect &amp; Flash Local Build
+                </button>
+
+                <div class="progress-block" id="flash-progress-block" hidden>
+                  <div class="progress-meta">
+                    <span id="flash-status-text" role="status" aria-live="polite">Ready</span>
+                    <span id="flash-percent" class="tabular">0%</span>
+                  </div>
+                  <progress id="flash-progress" max="100" value="0"></progress>
+                </div>
+
+                <details class="nested-details" id="flash-console-details">
+                  <summary>Flasher output</summary>
+                  <pre id="flash-console" class="flash-console"></pre>
+                </details>
+              </form>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ── Panel 2: Device Configuration (NVS) ────────────────────────── -->
+      <section
+        id="panel-configure"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-configure"
+        hidden="until-found"
+      >
+        <div class="panel-body panel-narrow">
+          <div class="panel-head">
+            <h1>Configure Device</h1>
+            <p class="panel-lead">
+              Write Wi-Fi credentials and your config repository URL directly to NVS. Zigbee pairings are preserved.
+            </p>
+          </div>
+
+          <form id="nvs-config-form" class="surface-block field-stack" novalidate>
+            <div class="field">
+              <label for="cfg-ssid">Wi-Fi SSID <span class="req" aria-hidden="true">*</span></label>
+              <input
+                type="text"
+                id="cfg-ssid"
+                name="wifi_ssid"
+                maxlength="32"
+                required
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                placeholder="MyHomeWiFi"
+              >
+            </div>
+
+            <div class="field">
+              <label for="cfg-pass">Wi-Fi Password</label>
+              <div class="password-wrap">
+                <input
+                  type="password"
+                  id="cfg-pass"
+                  name="wifi_pass"
+                  maxlength="64"
+                  autocomplete="off"
+                  placeholder="Optional for open networks"
+                >
+                <button
+                  type="button"
+                  id="cfg-pass-toggle"
+                  class="btn btn-secondary btn-sm"
+                  aria-pressed="false"
+                  aria-label="Show password"
+                >
+                  Show
+                </button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="cfg-url">Config Base URL <span class="req" aria-hidden="true">*</span></label>
+              <input
+                type="url"
+                id="cfg-url"
+                name="base_url"
+                maxlength="191"
+                required
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                aria-describedby="cfg-url-help"
+                placeholder="http://forgejo.local:3000/user/heating-config"
+              >
+              <span id="cfg-url-help" class="hint">
+                Device fetches <code>&lt;BASE_URL&gt;/raw/branch/main/config.json</code> (Forgejo — keeps everything local).
+              </span>
+            </div>
+
+            <p id="nvs-error" class="field-error" role="alert" hidden></p>
+            <p id="nvs-status" class="status-note" role="status" aria-live="polite" hidden></p>
+
+            <button type="submit" id="nvs-flash-btn" class="btn btn-primary btn-lg btn-full">
+              Save Config via USB
+            </button>
+
+            <details class="advanced-section advanced-inline" id="nvs-advanced-details">
+              <summary>Advanced options</summary>
+              <div class="advanced-body">
+                <div class="field">
+                  <label for="cfg-name">Device Name</label>
+                  <input
+                    type="text"
+                    id="cfg-name"
+                    name="device_name"
+                    maxlength="31"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    placeholder="ESP32-C6-ZIGBEE"
+                  >
+                </div>
+
+                <div class="advanced-actions">
+                  <button type="button" id="nvs-serial-send-btn" class="btn btn-secondary btn-sm" disabled>
+                    Send via Serial
+                  </button>
+                  <button type="button" id="nvs-serial-get-btn" class="btn btn-secondary btn-sm" disabled>
+                    Read (CFG GET)
+                  </button>
+                  <button type="button" id="nvs-download-btn" class="btn btn-secondary btn-sm">
+                    Download nvs.bin
+                  </button>
+                </div>
+
+                <p class="hint">
+                  Writes to NVS partition <code>0x9000</code>. Serial commands require an active connection in
+                  <button type="button" class="inline-link-btn" data-goto-tab="tab-logs">Serial Logs</button>.
+                </p>
+              </div>
+            </details>
+          </form>
+        </div>
+      </section>
+
+      <!-- ── Panel 3: Live Serial Log Monitor ───────────────────────────── -->
+      <section
+        id="panel-logs"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-logs"
+        hidden="until-found"
+      >
+        <div class="panel-body panel-wide">
+          <div class="logs-head">
+            <div class="logs-title-row">
+              <h1>Serial Logs</h1>
+              <span id="serial-status-pill" class="status-pill status-disconnected" role="status" aria-live="polite">
+                Disconnected
+              </span>
+            </div>
+
+            <div class="logs-primary-controls">
+              <button type="button" id="serial-connect-btn" class="btn btn-primary btn-sm">
+                Connect
+              </button>
+              <button type="button" id="serial-reset-btn" class="btn btn-secondary btn-sm" disabled>
+                Reset
+              </button>
+              <button type="button" id="log-clear-btn" class="btn btn-quiet btn-sm">
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <search class="log-toolbar" aria-label="Filter serial logs">
+            <div class="search-wrap">
+              <label for="log-search" class="visually-hidden">Filter logs</label>
+              <input
+                type="search"
+                id="log-search"
+                name="log_search"
+                placeholder="Filter logs (CHRONO, IEEE, SNTP…)"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+              >
+            </div>
+
+            <div class="level-filters" role="group" aria-label="Log levels">
+              <label class="level-chip level-e">
+                <input type="checkbox" name="level" value="E" checked>
+                <span>E <strong id="count-E" class="tabular">0</strong></span>
+              </label>
+              <label class="level-chip level-w">
+                <input type="checkbox" name="level" value="W" checked>
+                <span>W <strong id="count-W" class="tabular">0</strong></span>
+              </label>
+              <label class="level-chip level-i">
+                <input type="checkbox" name="level" value="I" checked>
+                <span>I <strong id="count-I" class="tabular">0</strong></span>
+              </label>
+              <label class="level-chip level-d">
+                <input type="checkbox" name="level" value="D" checked>
+                <span>D <strong id="count-D" class="tabular">0</strong></span>
+              </label>
+            </div>
+
+            <div class="toolbar-end">
+              <button
+                type="button"
+                id="serial-options-btn"
+                class="btn btn-secondary btn-sm"
+                popovertarget="serial-options-popover"
+              >
+                Options
+              </button>
+            </div>
+          </search>
+
+          <div id="serial-options-popover" class="options-popover" popover>
+            <div class="popover-inner">
+              <div class="popover-head">
+                <strong>Serial Options</strong>
+                <button
+                  type="button"
+                  class="btn btn-quiet btn-xs"
+                  popovertarget="serial-options-popover"
+                  popovertargetaction="hide"
+                  aria-label="Close serial options"
+                >
+                  Done
+                </button>
+              </div>
+
+              <div class="field">
+                <label for="serial-baud">Baud rate</label>
+                <select id="serial-baud" aria-label="Serial baud rate">
+                  <option value="115200" selected>115200 (default)</option>
+                  <option value="460800">460800</option>
+                  <option value="921600">921600</option>
+                  <option value="9600">9600</option>
+                </select>
+              </div>
+
+              <div class="popover-checks">
+                <label class="checkbox-inline">
+                  <input type="checkbox" name="level" value="RAW" checked>
+                  <span>Include raw output (<strong id="count-RAW" class="tabular">0</strong>)</span>
+                </label>
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="log-autoscroll" checked>
+                  <span>Auto-scroll</span>
+                </label>
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="log-timestamps">
+                  <span>Show timestamps</span>
+                </label>
+              </div>
+
+              <div class="popover-actions">
+                <button type="button" id="log-copy-btn" class="btn btn-secondary btn-sm">Copy logs</button>
+                <button type="button" id="log-download-btn" class="btn btn-secondary btn-sm">Download .log</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="ieee-helper" class="ieee-helper" hidden>
+            <div class="ieee-helper-head">
+              <strong>Detected Zigbee IEEE addresses</strong>
+              <span class="hint">Click to copy</span>
+            </div>
+            <div id="ieee-chips" class="ieee-chips"></div>
+          </div>
+
+          <div
+            id="log-viewport"
+            class="log-viewport"
+            role="log"
+            aria-label="ESP32-C6 serial output"
+            aria-live="off"
+            tabindex="0"
+          >
+            <div class="log-empty" id="log-empty">
+              Connect your ESP32-C6 over USB and select <strong>Connect</strong> to stream live output.
+              Use <strong>Reset</strong> after connecting to capture the full boot sequence.
+            </div>
+            <div id="log-lines" class="log-lines"></div>
+          </div>
+
+          <div class="log-footer">
+            <span id="log-line-stats" class="tabular">0 lines</span>
+            <span id="log-baud-summary" class="hint tabular">115200 8N1</span>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <p>
+      ESP32-C6 Zigbee Coordinator &middot;
+      <a href="https://esphome.github.io/esp-web-tools/" target="_blank" rel="noopener noreferrer">ESP Web Tools</a> &middot;
+      <a href="https://github.com/espressif/esptool-js" target="_blank" rel="noopener noreferrer">esptool-js</a>
+    </p>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

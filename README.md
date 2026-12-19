@@ -8,12 +8,12 @@ You can deploy the project in two fully supported modes (selected via `menuconfi
 
 | Mode | Hardware | How it works |
 |------|----------|--------------|
-| **Standalone** *(default)* | **1× ESP32-C6** | Connects to Wi-Fi at boot to sync time via SNTP and download `config.json` from a URL (e.g. Gitea), then shuts down Wi-Fi so the 2.4 GHz radio is dedicated to Zigbee. |
+| **Standalone** *(default)* | **1× ESP32-C6** | Connects to Wi-Fi at boot to sync time via SNTP and download `config.json` from a URL (e.g. **Forgejo** or **GitHub**), then shuts down Wi-Fi so the 2.4 GHz radio is dedicated to Zigbee. |
 | **Web Companion** *(optional)* | **ESP32-C6 + ESP32-C3** | The ESP32-C6 runs **Zigbee only** (zero Wi-Fi/radio sharing) while the ESP32-C3 stays on Wi-Fi serving an always-on **Web UI & REST API** over a 3-wire UART link. Schedules still execute autonomously on the C6 (with NVS fallback). |
 
 ## Key Features
 
-- **Automated Scheduling**: Supports multiple daily time slots per valve (`start` inclusive, `end` exclusive, including overnight slots). Outside active slots, valves fall back to `temp_low`.
+- **Automated Scheduling**: Supports multiple daily time slots per valve (`start` inclusive, `end` exclusive, including overnight slots). Outside active slots, valves fall back to `temp_low`. In Standalone mode, fetches `config.json` over Wi-Fi from **Forgejo** (local/self-hosted) or **GitHub** (see [Configuration URL](#configuration-url)).
 - **Dedicated Zigbee Radio**: Never time-shares Wi-Fi and Zigbee on the ESP32-C6 — either Wi-Fi shuts down after boot (Standalone) or runs on a separate ESP32-C3 (Companion).
 - **Room Temperature Monitoring**: Periodically reads and receives ZCL Thermostat `local_temperature` (`0x0201 / 0x0000`) from connected TRVs.
 - **Manual Control**: The physical **BOOT button** on the ESP32-C6 toggles all valves between HIGH and LOW. In Companion mode, you can also override all valves or individual valves (`Auto` / `High` / `Low` / custom °C) from the browser.
@@ -59,9 +59,12 @@ git submodule update --init --recursive
 
 ## Mode 1: Standalone ESP32-C6 (Default)
 
-### Secrets
+### Secrets & Runtime Configuration
 
-Copy `main/secrets.example` to `main/secrets.h` (it is git-ignored) and fill in:
+You can configure `WIFI_SSID`, `WIFI_PASS`, `BASE_URL`, and `DEVICE_NAME` in two ways (**NVS takes precedence** over `secrets.h`):
+
+1. **At runtime via NVS (recommended for pre-built CI/Release binaries)**: Open the [Web Flasher](docs/) and use **Device Configuration (NVS)** to write settings directly to flash (`0x9000`) over USB, or send `CFG SET ssid=...` / `pass=...` / `url=...` / `name=...` + `CFG REBOOT` over the primary serial console.
+2. **At compile time**: Copy `main/secrets.example` to `main/secrets.h` (git-ignored) and fill in:
 
 | Define        | Description                                                              |
 |---------------|--------------------------------------------------------------------------|
@@ -78,9 +81,9 @@ In Standalone mode, the firmware downloads the configuration from:
 <BASE_URL>/raw/branch/main/config.json
 ```
 
-This is the **Gitea** raw-file layout, so `BASE_URL` is typically the repository URL, e.g. `http://gitea.local:3000/user/heating-config`. Other hosts (GitHub, a plain web server, …) use different paths: adjust `CONFIG_JSON_URL` in `main/ha_valve_regulator.c` accordingly.
+This is the **Forgejo** raw-file layout (self-hosted, so everything stays in-house/local), e.g. `http://forgejo.local:3000/user/heating-config` or `https://forgejo.example.com/user/heating-config`. For **GitHub** or other hosts, adjust the URL suffix in `main/ha_valve_regulator.c` accordingly.
 
-> **HTTPS note**: HTTPS URLs are supported and the server certificate is validated against the ESP-IDF certificate bundle (Mozilla root CAs), so any site with a certificate from a public CA (e.g. Let's Encrypt) works out of the box. Self-signed certificates and private CAs are **rejected**: use plain HTTP on a trusted local network in that case. Validation needs a correct clock, which is why the time is synchronized before the download.
+> **HTTPS note**: HTTPS URLs are verified against the ESP-IDF default CA certificate bundle (`esp_crt_bundle_attach`, e.g. Let's Encrypt / public CAs), after SNTP sets the system clock. Self-signed certificates or custom private CAs are not trusted without embedding their root CA; use plain HTTP on a trusted local network in that case.
 
 ### Build and Flash (Standalone)
 
@@ -97,7 +100,7 @@ This is the **Gitea** raw-file layout, so `BASE_URL` is typically the repository
 
 ## Mode 2: Dual-Chip Web Companion (ESP32-C6 + ESP32-C3)
 
-In Companion mode, the ESP32-C3 runs an always-on Wi-Fi web server (storing `config.json` in its own NVS flash — no Gitea or external server needed) and communicates with the ESP32-C6 over a line-delimited JSON (NDJSON) UART1 link.
+In Companion mode, the ESP32-C3 runs an always-on Wi-Fi web server (storing `config.json` in its own NVS flash — no Forgejo/GitHub or external server needed) and communicates with the ESP32-C6 over a line-delimited JSON (NDJSON) UART1 link.
 
 ### 1. Wiring
 
@@ -191,6 +194,21 @@ Limits and validation:
 - Temperatures outside **500–3500** (5–35 °C) are rejected and the default is kept.
 - Slots with an invalid time are skipped; unknown fields are ignored.
 
+## Web Flasher & Serial Log Monitor
+
+The [`docs/`](docs/) directory contains a static browser utility (Chrome, Edge, or Opera over HTTPS or `http://localhost`) powered by **ESP Web Tools**, **esptool-js**, and the **Web Serial API**:
+
+- **Flash the hosted CI/Release build**: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) builds and merges the ESP32-C6 firmware and deploys `docs/` + `manifest.json` + the downloadable `.bin` to GitHub Pages on pushes to `master` and on releases (enable *Settings → Pages → Source: GitHub Actions* in your repository).
+- **Configure Wi-Fi & URL (NVS)**: Write `WIFI_SSID`, `WIFI_PASS`, `BASE_URL`, and `DEVICE_NAME` directly to the NVS partition (`0x9000`) via USB flash (without touching `zb_storage` Zigbee pairings) or over the serial console (`CFG SET` / `CFG GET` / `CFG REBOOT`).
+- **Flash a local build**: Select your `build/ha_valve_regulator.bin` (offset `0x10000`), a merged binary (`0x0`), or the 3-part ESP-IDF build (`bootloader.bin`, `partition-table.bin`, `ha_valve_regulator.bin`).
+- **Live Serial Logs**: Connect over USB (`115200` baud), reset the board from the browser, filter by log level (`E`/`W`/`I`/`D`) or text, copy/download `.log` files, and copy newly discovered Zigbee TRV `ieee` addresses with one click.
+
+To run the web page locally:
+```bash
+python3 -m http.server -d docs 8080
+```
+Then open `http://localhost:8080`.
+
 ## Development
 
 - **Repository layout**:
@@ -227,14 +245,17 @@ Limits and validation:
   ```bash
   find main components/valve_common companion_c3/main \( -name '*.c' -o -name '*.h' \) ! -name 'jsmn.h' -exec clang-format --dry-run --Werror {} +
   ```
-- **CI**: `.github/workflows/ci.yml` runs all three firmware builds (`esp32c6` standalone, `esp32c6` companion, `esp32c3` web companion), host unit tests, and the format check on every push and pull request.
+- **CI & Releases**:
+  - `.github/workflows/ci.yml` runs all three firmware builds (`esp32c6` standalone — uploading `firmware-esp32c6`, `esp32c6` companion, and `esp32c3` web companion), host unit tests, and `clang-format` on every push and pull request.
+  - `.github/workflows/release.yml` attaches the merged and individual `.bin` files, `manifest.json`, and `SHA256SUMS.txt` to GitHub Releases whenever a `v*` tag or release is published.
+  - `.github/workflows/pages.yml` deploys the Web Flasher with the latest firmware to GitHub Pages.
 
 ## Initialization Sequence
 
 ### Standalone Mode (ESP32-C6)
-1. **NVS Init**: Prepares internal storage.
+1. **NVS Init**: Prepares internal storage and loads runtime settings.
 2. **Wi-Fi Connect**: Connects to the configured SSID (waits up to 20 s).
-3. **SNTP Sync**: Synchronizes the internal clock with network time (waits up to 30 s). This comes first because HTTPS certificate validation needs a valid clock.
+3. **SNTP Sync**: Synchronizes the internal clock with network time (waits up to 30 s) so TLS certificate validation has a valid date.
 4. **HTTP(S) Download**: Fetches the TRV configuration JSON.
 5. **Wi-Fi Shutdown**: De-initializes Wi-Fi components to dedicate the 2.4 GHz radio to Zigbee.
 6. **Zigbee Start**: Initializes the Zigbee Coordinator (forming a new network on first boot) and opens the network for pairing.

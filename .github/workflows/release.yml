@@ -1,0 +1,74 @@
+name: Release Firmware (ESP32-C6)
+
+on:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: Build & attach release binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The real secrets.h is gitignored; provide a dummy so the release build compiles.
+      # Users configure Wi-Fi / BASE_URL / DEVICE_NAME at runtime via NVS or serial console.
+      - name: Provide dummy secrets
+        run: cp main/secrets.example main/secrets.h
+
+      - name: Build and merge ESP32-C6 firmware
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: release-v5.3
+          target: esp32c6
+          path: '.'
+          command: |
+            idf.py set-target esp32c6
+            idf.py build
+            cd build
+            esptool.py --chip esp32c6 merge_bin -o ../ha_valve_regulator-esp32c6-merged.bin @flash_args
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p release-assets
+          cp ha_valve_regulator-esp32c6-merged.bin release-assets/
+          cp build/ha_valve_regulator.bin release-assets/
+          cp build/bootloader/bootloader.bin release-assets/
+          cp build/partition_table/partition-table.bin release-assets/
+          fw_version="${GITHUB_REF_NAME#v}"
+          cat > release-assets/manifest.json <<EOF
+          {
+            "name": "Zigbee Valve Regulator Coordinator (ESP32-C6)",
+            "version": "${fw_version}",
+            "new_install_prompt_erase": true,
+            "builds": [
+              {
+                "chipFamily": "ESP32-C6",
+                "parts": [
+                  { "path": "ha_valve_regulator-esp32c6-merged.bin", "offset": 0 }
+                ]
+              }
+            ]
+          }
+          EOF
+          (cd release-assets && sha256sum *.bin > SHA256SUMS.txt)
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes
+          fi
