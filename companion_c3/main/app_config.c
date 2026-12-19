@@ -47,7 +47,14 @@ static bool is_placeholder_or_empty(const char *s, const char *p1, const char *p
 static bool read_nvs_str(nvs_handle_t handle, const char *key, char *out, size_t out_size) {
     size_t len = out_size;
     esp_err_t err = nvs_get_str(handle, key, out, &len);
-    return err == ESP_OK;
+    if (err != ESP_OK) {
+        out[0] = '\0';
+        if (err != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGW(TAG, "NVS key '%s' unreadable: %s", key, esp_err_to_name(err));
+        }
+        return false;
+    }
+    return true;
 }
 
 static esp_err_t save_nvs_str(const char *key, const char *val) {
@@ -70,9 +77,13 @@ void app_config_init(app_config_t *out) {
     nvs_handle_t handle;
     bool nvs_ok = (nvs_open(APP_CFG_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK);
 
-    bool ssid_from_nvs = nvs_ok && read_nvs_str(handle, "wifi_ssid", out->wifi_ssid, sizeof(out->wifi_ssid));
+    // Empty SSID / name stored in NVS count as unset so the secrets.h fallback still applies.
+    // An empty password is valid (open network) and therefore still counts as stored.
+    bool ssid_from_nvs = nvs_ok && read_nvs_str(handle, "wifi_ssid", out->wifi_ssid, sizeof(out->wifi_ssid)) &&
+                         out->wifi_ssid[0] != '\0';
     bool pass_from_nvs = nvs_ok && read_nvs_str(handle, "wifi_pass", out->wifi_pass, sizeof(out->wifi_pass));
-    bool name_from_nvs = nvs_ok && read_nvs_str(handle, "device_name", out->device_name, sizeof(out->device_name));
+    bool name_from_nvs = nvs_ok && read_nvs_str(handle, "device_name", out->device_name, sizeof(out->device_name)) &&
+                         out->device_name[0] != '\0';
 
     if (nvs_ok) {
         nvs_close(handle);
@@ -118,16 +129,44 @@ static void handle_cfg_line(char *line) {
     } else if (strncmp(cmd, "SET ", 4) == 0) {
         const char *kv = cmd + 4;
         esp_err_t err = ESP_ERR_INVALID_ARG;
+        const char *key = NULL;
+        char *dst = NULL;
+        size_t cap = 0;
+        const char *val = NULL;
+        bool required = false;
         if (strncmp(kv, "ssid=", 5) == 0) {
-            snprintf(s_active_cfg.wifi_ssid, sizeof(s_active_cfg.wifi_ssid), "%s", kv + 5);
-            s_active_cfg.has_wifi = s_active_cfg.wifi_ssid[0] != '\0';
-            err = save_nvs_str("wifi_ssid", s_active_cfg.wifi_ssid);
+            key = "wifi_ssid";
+            dst = s_active_cfg.wifi_ssid;
+            cap = sizeof(s_active_cfg.wifi_ssid);
+            val = kv + 5;
+            required = true;
         } else if (strncmp(kv, "pass=", 5) == 0) {
-            snprintf(s_active_cfg.wifi_pass, sizeof(s_active_cfg.wifi_pass), "%s", kv + 5);
-            err = save_nvs_str("wifi_pass", s_active_cfg.wifi_pass);
+            key = "wifi_pass";
+            dst = s_active_cfg.wifi_pass;
+            cap = sizeof(s_active_cfg.wifi_pass);
+            val = kv + 5;
         } else if (strncmp(kv, "name=", 5) == 0) {
-            snprintf(s_active_cfg.device_name, sizeof(s_active_cfg.device_name), "%s", kv + 5);
-            err = save_nvs_str("device_name", s_active_cfg.device_name);
+            key = "device_name";
+            dst = s_active_cfg.device_name;
+            cap = sizeof(s_active_cfg.device_name);
+            val = kv + 5;
+            required = true;
+        }
+        if (key && strlen(val) >= cap) {
+            ESP_LOGE(TAG, "CFG ERR: value too long (max %u bytes)", (unsigned int)(cap - 1));
+            return;
+        }
+        if (key && required && val[0] == '\0') {
+            ESP_LOGE(TAG, "CFG ERR: value must not be empty");
+            return;
+        }
+        if (key) {
+            // Persist first; only update the in-RAM copy when the write succeeded.
+            err = save_nvs_str(key, val);
+            if (err == ESP_OK) {
+                snprintf(dst, cap, "%s", val);
+                s_active_cfg.has_wifi = s_active_cfg.wifi_ssid[0] != '\0';
+            }
         }
         if (err == ESP_OK) {
             ESP_LOGI(TAG, "CFG OK: saved to NVS");
@@ -148,7 +187,7 @@ static void handle_cfg_line(char *line) {
         }
         if (err == ESP_OK) {
             memset(&s_active_cfg, 0, sizeof(s_active_cfg));
-            ESP_LOGI(TAG, "CFG OK: NVS cleared");
+            ESP_LOGI(TAG, "CFG OK: NVS cleared (reboot to apply defaults)");
         } else {
             ESP_LOGE(TAG, "CFG ERR: %s", esp_err_to_name(err));
         }
@@ -163,17 +202,37 @@ static void handle_cfg_line(char *line) {
 
 static void console_task(void *pvParameters) {
     (void)pvParameters;
+    // stdin reads are non-blocking here: accumulate characters and only dispatch complete lines,
+    // so a slowly typed/pasted command is never executed as a truncated fragment.
     char line[256];
+    size_t pos = 0;
+    bool overflow = false;
     while (1) {
-        if (fgets(line, sizeof(line), stdin) != NULL) {
-            handle_cfg_line(line);
-        } else {
+        int c = getchar();
+        if (c == EOF) {
             clearerr(stdin);
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (c == '\n' || c == '\r') {
+            if (overflow) {
+                ESP_LOGE(TAG, "CFG ERR: line too long, discarded");
+            } else if (pos > 0) {
+                line[pos] = '\0';
+                handle_cfg_line(line);
+            }
+            pos = 0;
+            overflow = false;
+            continue;
+        }
+        if (pos + 1 < sizeof(line)) {
+            line[pos++] = (char)c;
+        } else {
+            overflow = true;
         }
     }
 }
 
 void app_config_start_console_task(void) {
-    xTaskCreate(console_task, "cfg_console", 3072, NULL, tskIDLE_PRIORITY + 1, NULL);
+    xTaskCreate(console_task, "cfg_console", 4096, NULL, tskIDLE_PRIORITY + 1, NULL);
 }
