@@ -5,27 +5,29 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/event_groups.h"
 #include "freertos/semphr.h"
-#include "esp_wifi.h"
 #include "esp_system.h"
-#include "esp_sntp.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
-#include "esp_event.h"
-#include "esp_netif.h"
 #include "ha/esp_zigbee_ha_standard.h"
 #include "ha_valve_regulator.h"
-#include "secrets.h"
 #include "esp_zigbee_core.h"
 #include "zcl/esp_zigbee_zcl_common.h"
 #include "driver/gpio.h"
-#include "config_loader.h"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
+
+#if CONFIG_VALVE_MODE_STANDALONE
+#include "freertos/event_groups.h"
+#include "esp_wifi.h"
+#include "esp_sntp.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "secrets.h"
+#include "config_loader.h"
 
 static const char *TAG = DEVICE_NAME;
 
@@ -35,6 +37,11 @@ static EventGroupHandle_t s_wifi_event_group;
 
 // Full JSON config URL
 #define CONFIG_JSON_URL BASE_URL "/raw/branch/main/config.json"
+#else
+#include "uart_bridge.h"
+
+static const char *TAG = "VALVE_C6";
+#endif
 
 #define BOARD_LED_GPIO CONFIG_VALVE_LED_GPIO
 
@@ -627,7 +634,7 @@ void chronothermostat_task(void *pvParameters) {
         bool zb_ready = s_zb_ready;
         xSemaphoreGive(s_state_mutex);
 
-#if CONFIG_VALVE_DEGRADED_RESTART_MINUTES > 0
+#if CONFIG_VALVE_MODE_STANDALONE && CONFIG_VALVE_DEGRADED_RESTART_MINUTES > 0
         // WiFi is off after boot, so a missing config or clock can only be fixed by a restart
         if (degraded &&
             xTaskGetTickCount() >= pdMS_TO_TICKS(CONFIG_VALVE_DEGRADED_RESTART_MINUTES * 60 * 1000)) {
@@ -1021,7 +1028,8 @@ static void zb_buttons_handler(switch_func_pair_t *button_func_pair) {
     valve_set_override(true, NULL, toggle_high ? UART_OVERRIDE_HIGH : UART_OVERRIDE_LOW, 0);
 }
 
-// 4. WIFI
+#if CONFIG_VALVE_MODE_STANDALONE
+// 4. WIFI (Standalone mode only)
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
@@ -1072,6 +1080,7 @@ static void wifi_init_sta(void) {
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 }
+#endif // CONFIG_VALVE_MODE_STANDALONE
 
 // 5. ZIGBEE TASK (dedicated mandatory task)
 static void esp_zb_task(void *pvParameters) {
@@ -1129,7 +1138,7 @@ void app_main(void) {
     gpio_set_level(BOARD_LED_GPIO, 0);
 
     // PHASE 1: NVS
-    ESP_LOGI(TAG, "[1/6] Initializing NVS...");
+    ESP_LOGI(TAG, "Initializing NVS...");
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -1137,6 +1146,7 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
+#if CONFIG_VALVE_MODE_STANDALONE
     // PHASE 2: WiFi
     ESP_LOGI(TAG, "[2/6] Starting WiFi...");
     wifi_init_sta();
@@ -1215,6 +1225,24 @@ void app_main(void) {
 
     // PHASE 6: Start Zigbee
     ESP_LOGI(TAG, "[6/6] Starting Zigbee Coordinator...");
+#else
+    // Companion mode: Wi-Fi is never initialized; time and config arrive over UART from ESP32-C3.
+    setenv("TZ", CONFIG_VALVE_TIMEZONE, 1);
+    tzset();
+
+    ESP_LOGI(TAG, "[1/3] Loading fallback config from NVS (if any)...");
+    if (uart_bridge_load_saved_config()) {
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        int loaded = g_device_count;
+        xSemaphoreGive(s_state_mutex);
+        if (loaded > 0) blink_led(loaded, 150, 150);
+    }
+
+    ESP_LOGI(TAG, "[2/3] Starting Companion UART bridge...");
+    uart_bridge_start();
+
+    ESP_LOGI(TAG, "[3/3] Starting Zigbee Coordinator (dedicated 2.4 GHz radio)...");
+#endif
     esp_zb_platform_config_t config = {
         .radio_config = ESP_ZB_DEFAULT_RADIO_CONFIG(),
         .host_config = ESP_ZB_DEFAULT_HOST_CONFIG(),
