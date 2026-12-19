@@ -59,7 +59,7 @@ git submodule update --init --recursive
 
 ## Mode 1: Standalone ESP32-C6 (Default)
 
-### 1. Secrets
+### Secrets
 
 Copy `main/secrets.example` to `main/secrets.h` (it is git-ignored) and fill in:
 
@@ -147,7 +147,7 @@ REST endpoints exposed by the ESP32-C3:
 - `GET /api/status` — Combined C3 telemetry (IP, RSSI, NTP time, C6 link status) and C6 Zigbee status
 - `GET /api/config` / `PUT /api/config` — Read or validate/save/sync `config.json`
 - `POST /api/permit_join` — `{"seconds": 60}` (`0` to close)
-- `POST /api/override` — `{"ieee": "all" | "<16hex>", "mode": "auto" | "high" | "low" | "temp", "temp": 2150}`
+- `POST /api/override` — `{"ieee": "all" | "<16hex>", "mode": "auto" | "high" | "low" | "temp", "temp": 2150}` (`"temp"` required only when `"mode": "temp"`)
 - `POST /api/sync` — Trigger an immediate time + config + status sync to the C6
 
 ---
@@ -215,7 +215,7 @@ Limits and validation:
   | `VALVE_DEGRADED_RESTART_MINUTES`  | 30                             | Standalone only: restart delay after failed config/SNTP boot.|
   | `VALVE_NTP_SERVER`                | `pool.ntp.org`                 | Standalone only: SNTP server.                                |
   | `VALVE_TIMEZONE`                  | `CET-1CEST,M3.5.0,M10.5.0/3`   | POSIX timezone string.                                       |
-  | `VALVE_UART_PORT / TX / RX / BAUD`| `1 / 6 / 7 / 115200`           | Companion only: UART link settings to ESP32-C3.              |
+  | `VALVE_UART_PORT / TX_GPIO / RX_GPIO / BAUD`| `1 / 6 / 7 / 115200` | Companion only: UART link settings to ESP32-C3.              |
 
 - **Host unit tests**: The portable parsing/scheduling logic (`components/valve_common/config_parser.c`) and UART protocol (`components/valve_common/uart_proto.c`) are unit-tested off-target — no ESP-IDF required:
   ```bash
@@ -250,7 +250,7 @@ If the SNTP sync or the download fails, the coordinator still starts, but the sc
 - **Pairing**: Put your TRV into pairing mode within the pairing window (or click **Pair (60s)** in the C3 Web UI). Once it joins the network, the ESP32-C6 matches its IEEE address against the JSON config and immediately applies the current target temperature. Unknown valves are logged on the serial monitor and surfaced in the Web UI.
 - **Monitoring**: View live status via the Web UI (Companion mode) or serial monitor (`Ctrl+]` to exit; a status summary including measured room temperatures is printed every 5 minutes).
 - **Manual Override**: Press the **BOOT button** on the C6 to force all valves HIGH/LOW, or use the Web UI controls for global or per-valve overrides. Scheduled automation resumes at the next time slot transition (or when clicking **Auto**).
-- **Re-sync & recovery**: The current target is re-sent to every connected valve at startup and every 30 minutes (`VALVE_RESYNC_MINUTES`), and room temperature is polled every 5 minutes.
+- **Re-sync & recovery**: The current target is re-sent to every connected valve at startup and every 30 minutes (`VALVE_RESYNC_MINUTES`), and room temperature is polled every 5 minutes. In Standalone mode, if config download or SNTP fails at boot, the schedule stays suspended (valves are left untouched) and the board restarts after 30 minutes (`VALVE_DEGRADED_RESTART_MINUTES`) to retry.
 - **LED feedback (ESP32-C6)**:
   - N blinks after config load: N devices loaded from JSON/NVS.
   - 1 long blink (1 s): time synchronized (Standalone mode).

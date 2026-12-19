@@ -35,7 +35,9 @@ jobs:
 
       # Companion mode does not use Wi-Fi or main/secrets.h; enable it via defaults overlay.
       - name: Enable companion mode defaults
-        run: cat sdkconfig.defaults.companion >> sdkconfig.defaults
+        run: |
+          printf '\n' >> sdkconfig.defaults
+          cat sdkconfig.defaults.companion >> sdkconfig.defaults
 
       - name: ESP-IDF build
         uses: espressif/esp-idf-ci-action@v1
