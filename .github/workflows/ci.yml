@@ -58,6 +58,6 @@ jobs:
 
       - name: Check formatting
         run: |
-          files=$(find main -maxdepth 1 \( -name '*.c' -o -name '*.h' \) ! -name 'jsmn.h')
+          files=$(find main components/valve_common \( -name '*.c' -o -name '*.h' \) ! -name 'jsmn.h')
           echo "Checking:"; echo "$files"
           clang-format --dry-run --Werror $files

@@ -237,13 +237,79 @@ static void test_malformed_and_overflow(void) {
     CHECK(!uart_proto_parse_cmd("{not json", 9, &cmd));
     CHECK(!uart_proto_parse_cmd("{\"type\":\"unknown\"}", 18, &cmd));
     CHECK(!uart_proto_parse_cmd("{\"type\":\"set_time\",\"epoch\":-5}", 30, &cmd));
-    CHECK(!uart_proto_parse_msg("{\"type\":\"ack\"}", 14, &msg)); // missing "ok"
+    CHECK(!uart_proto_parse_msg("{\"type\":\"ack\"}", 14, &msg));   // missing "ok"
     CHECK(!uart_proto_parse_msg("{\"type\":\"hello\"}", 16, &msg)); // missing "proto"
 
-    // Tiny buffer must return -1 safely without overflowing
+    // Trailing / concatenated objects and valueless/unquoted keys must be rejected
+    const char *concat = "{\"type\":\"ping\"}{\"type\":\"get_status\"}\n";
+    CHECK(!uart_proto_parse_cmd(concat, (int)strlen(concat), &cmd));
+    const char *trailing = "{\"type\":\"ping\"} junk\n";
+    CHECK(!uart_proto_parse_cmd(trailing, (int)strlen(trailing), &cmd));
+    const char *valueless = "{\"type\",\"ping\"}\n";
+    CHECK(!uart_proto_parse_cmd(valueless, (int)strlen(valueless), &cmd));
+    const char *unquoted = "{type:\"ping\"}\n";
+    CHECK(!uart_proto_parse_cmd(unquoted, (int)strlen(unquoted), &cmd));
+
+    // Malformed id must be rejected rather than silently defaulting to 0
+    const char *bad_id_cmd = "{\"type\":\"ping\",\"id\":\"abc\"}\n";
+    CHECK(!uart_proto_parse_cmd(bad_id_cmd, (int)strlen(bad_id_cmd), &cmd));
+    const char *neg_id_cmd = "{\"type\":\"ping\",\"id\":-1}\n";
+    CHECK(!uart_proto_parse_cmd(neg_id_cmd, (int)strlen(neg_id_cmd), &cmd));
+    const char *bad_id_ack = "{\"type\":\"ack\",\"id\":\"x\",\"ok\":true}\n";
+    CHECK(!uart_proto_parse_msg(bad_id_ack, (int)strlen(bad_id_ack), &msg));
+
+    // 64-to-32-bit overflow on hello.proto must be rejected
+    const char *proto_ovf = "{\"type\":\"hello\",\"proto\":4294967297}\n";
+    CHECK(!uart_proto_parse_msg(proto_ovf, (int)strlen(proto_ovf), &msg));
+
+    // Octal / negative wraparound on u16 fields must not misparse
+    const char *octal_pan = "{\"type\":\"hello\",\"proto\":1,\"pan_id\":\"0100\"}\n";
+    CHECK(uart_proto_parse_msg(octal_pan, (int)strlen(octal_pan), &msg));
+    CHECK(msg.data.hello.pan_id == 100); // decimal 100, not octal 64
+    const char *neg_pan = "{\"type\":\"hello\",\"proto\":1,\"pan_id\":\"-4294967295\"}\n";
+    CHECK(uart_proto_parse_msg(neg_pan, (int)strlen(neg_pan), &msg));
+    CHECK(msg.data.hello.pan_id == 0); // rejected, stays 0
+
+    // CRLF and missing trailing newline
+    const char *crlf = "{\"type\":\"ping\",\"id\":5}\r\n";
+    CHECK(uart_proto_parse_cmd(crlf, (int)strlen(crlf), &cmd) && cmd.id == 5);
+    const char *no_nl = "{\"type\":\"ping\",\"id\":6}";
+    CHECK(uart_proto_parse_cmd(no_nl, (int)strlen(no_nl), &cmd) && cmd.id == 6);
+
+    // Control char & \uXXXX escape roundtrip
+    char buf[256];
+    const char *ctrl_err = "esc:\x1b\t\n\r/\"\\";
+    int n = uart_proto_build_ack(buf, sizeof(buf), 99, false, ctrl_err);
+    CHECK(n > 0 && uart_proto_parse_msg(buf, n, &msg));
+    CHECK(strcmp(msg.data.ack.err, ctrl_err) == 0);
+
+    // Non-ASCII BMP \uXXXX decode (U+00B0 degree symbol -> UTF-8 0xC2 0xB0)
+    const char *u_esc = "{\"type\":\"ack\",\"id\":1,\"ok\":false,\"err\":\"21\\u00b0C\"}\n";
+    CHECK(uart_proto_parse_msg(u_esc, (int)strlen(u_esc), &msg));
+    CHECK(strcmp(msg.data.ack.err, "21\xc2\xb0" "C") == 0);
+
+    // set_config injection, whitespace-only, embedded NUL, and non-object rejection
+    CHECK(uart_proto_build_set_config(buf, sizeof(buf), 1, "  \n ", 4) == -1);
+    CHECK(uart_proto_build_set_config(buf, sizeof(buf), 1, "[1,2]", 5) == -1);
+    const char *inj = "{\"devices\":[]},\"id\":99";
+    CHECK(uart_proto_build_set_config(buf, sizeof(buf), 1, inj, (int)strlen(inj)) == -1);
+    const char nul_cfg[] = {'{', '\0', '}'};
+    CHECK(uart_proto_build_set_config(buf, sizeof(buf), 1, nul_cfg, 3) == -1);
+
+    // Boundary checks on permit_join, override, set_time
+    const char *pj_bad = "{\"type\":\"permit_join\",\"seconds\":255}\n";
+    CHECK(!uart_proto_parse_cmd(pj_bad, (int)strlen(pj_bad), &cmd));
+    CHECK(uart_proto_build_override(buf, sizeof(buf), 1, false, NULL, UART_OVERRIDE_AUTO, 0) == -1);
+    CHECK(uart_proto_build_set_time(buf, sizeof(buf), 1, 0, NULL) == -1);
+    n = uart_proto_build_set_time(buf, sizeof(buf), 1, 1700000000LL, NULL);
+    CHECK(n > 0 && uart_proto_parse_cmd(buf, n, &cmd) && cmd.data.set_time.tz[0] == '\0');
+
+    // Tiny / NULL buffers must return -1 safely without overflowing
     char tiny[8];
     CHECK(uart_proto_build_ping(tiny, sizeof(tiny), 1) == -1);
     CHECK(uart_proto_build_ack(tiny, sizeof(tiny), 1, true, NULL) == -1);
+    CHECK(uart_proto_build_ping(NULL, 64, 1) == -1);
+    CHECK(uart_proto_build_ping(tiny, 0, 1) == -1);
 }
 
 int main(void) {

@@ -53,6 +53,14 @@ static void test_parse_ieee(void) {
     char formatted[17];
     config_format_ieee(expect, formatted);
     CHECK(strcmp(formatted, "00124b002a123456") == 0);
+
+    const uint8_t zeros[8] = {0};
+    config_format_ieee(zeros, formatted);
+    CHECK(strcmp(formatted, "0000000000000000") == 0);
+
+    const uint8_t ones[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    config_format_ieee(ones, formatted);
+    CHECK(strcmp(formatted, "ffffffffffffffff") == 0);
 }
 
 // ── config_get_current_temp ────────────────────────────────────────────────
@@ -261,6 +269,23 @@ static void test_parse_json_into_preserves_globals(void) {
     CHECK(config_parse_json_into(empty, (int)strlen(empty), tmp, MAX_DEVICES, &count) == true);
     CHECK(count == 0);
     CHECK(g_device_count == 1);
+
+    // NULL / invalid args & unclosed JSON
+    CHECK(config_parse_json_into(NULL, 10, tmp, MAX_DEVICES, &count) == false);
+    CHECK(config_parse_json_into(good, 0, tmp, MAX_DEVICES, &count) == false);
+    CHECK(config_parse_json_into(good, (int)strlen(good), NULL, MAX_DEVICES, &count) == false);
+    CHECK(config_parse_json_into(good, (int)strlen(good), tmp, 0, &count) == false);
+    CHECK(config_parse_json_into("{\"devices\":[", 12, tmp, MAX_DEVICES, &count) == false);
+
+    // max_devices smaller than device count in JSON
+    const char *two = "{\"devices\":[{\"name\":\"A\"},{\"name\":\"B\"}]}";
+    CHECK(config_parse_json_into(two, (int)strlen(two), tmp, 1, &count) == true);
+    CHECK(count == 1 && strcmp(tmp[0].name, "A") == 0);
+
+    // Escaped quotes/backslashes in device name are unescaped cleanly
+    const char *esc = "{\"devices\":[{\"name\":\"Bath \\\"Main\\\" \\\\ 1\"}]}";
+    CHECK(config_parse_json_into(esc, (int)strlen(esc), tmp, MAX_DEVICES, &count) == true);
+    CHECK(count == 1 && strcmp(tmp[0].name, "Bath \"Main\" \\ 1") == 0);
 }
 
 int main(void) {

@@ -2,7 +2,7 @@
 # Builds without the ESP-IDF: run with
 #   cmake -S test/host -B build_host && cmake --build build_host && ctest --test-dir build_host
 cmake_minimum_required(VERSION 3.16)
-project(config_parser_tests C)
+project(valve_host_tests C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)

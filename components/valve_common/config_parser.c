@@ -18,12 +18,48 @@ int g_device_count = 0;
 
 // ── jsmn Helpers ──────────────────────────────────────────────────────────
 
-// Copies a token's text into a C-string buffer
+// Copies a token's text into a C-string buffer, unescaping JSON string escapes
 static void tok_str(const char *json, const jsmntok_t *t, char *out, size_t out_len) {
-    int len = t->end - t->start;
-    if (len >= (int)out_len) len = (int)out_len - 1;
-    memcpy(out, json + t->start, len);
-    out[len] = '\0';
+    if (!out || out_len == 0) return;
+    size_t dst = 0;
+    for (int i = t->start; i < t->end && dst + 1 < out_len; i++) {
+        char c = json[i];
+        if (t->type == JSMN_STRING && c == '\\' && i + 1 < t->end) {
+            i++;
+            switch (json[i]) {
+                case '"':
+                    out[dst++] = '"';
+                    break;
+                case '\\':
+                    out[dst++] = '\\';
+                    break;
+                case '/':
+                    out[dst++] = '/';
+                    break;
+                case 'b':
+                    out[dst++] = '\b';
+                    break;
+                case 'f':
+                    out[dst++] = '\f';
+                    break;
+                case 'n':
+                    out[dst++] = '\n';
+                    break;
+                case 'r':
+                    out[dst++] = '\r';
+                    break;
+                case 't':
+                    out[dst++] = '\t';
+                    break;
+                default:
+                    out[dst++] = json[i];
+                    break;
+            }
+        } else {
+            out[dst++] = c;
+        }
+    }
+    out[dst] = '\0';
 }
 
 // Compares a token with a string literal
@@ -224,6 +260,11 @@ bool config_parse_json_into(const char *json, int len, device_config_t *out_devi
 
     jsmn_init(&p);
     int r = jsmn_parse(&p, json, (size_t)len, toks, (unsigned int)needed);
+    if (r < 0) {
+        APP_LOGE(TAG, "jsmn parse error: %d", r);
+        free(toks);
+        return false;
+    }
     if (r < 1 || toks[0].type != JSMN_OBJECT) {
         APP_LOGE(TAG, "JSON root is not an object");
         free(toks);

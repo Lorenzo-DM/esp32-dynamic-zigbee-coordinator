@@ -8,6 +8,7 @@
 #include "jsmn.h"
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +37,7 @@ static void bw_init(buf_writer_t *w, char *buf, size_t cap) {
 
 static void bw_putc(buf_writer_t *w, char c) {
     if (w->overflow) return;
-    if (w->pos + 1 >= w->cap) {
+    if (w->cap - w->pos <= 1) {
         w->overflow = true;
         return;
     }
@@ -47,7 +48,7 @@ static void bw_putc(buf_writer_t *w, char c) {
 static void bw_puts(buf_writer_t *w, const char *s) {
     if (w->overflow || !s) return;
     size_t n = strlen(s);
-    if (w->pos + n >= w->cap) {
+    if (n >= w->cap - w->pos) {
         w->overflow = true;
         return;
     }
@@ -108,34 +109,6 @@ static void bw_json_str(buf_writer_t *w, const char *s) {
     bw_putc(w, '"');
 }
 
-// Appends a JSON object/value while stripping unquoted whitespace so embedded
-// pretty-printed config.json never emits a newline inside an NDJSON frame.
-static bool bw_json_minified(buf_writer_t *w, const char *json, int len) {
-    if (!json || len <= 0) return false;
-    bool in_str = false;
-    bool escaped = false;
-    for (int i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)json[i];
-        if (in_str) {
-            if (c < 0x20) return false; // unescaped control char inside string
-            bw_putc(w, (char)c);
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                in_str = false;
-            }
-        } else {
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-            if (c == '"') in_str = true;
-            bw_putc(w, (char)c);
-        }
-        if (w->overflow) return false;
-    }
-    return !in_str && !escaped;
-}
-
 static int bw_finish_line(buf_writer_t *w) {
     bw_putc(w, '\n');
     if (w->overflow) return -1;
@@ -159,7 +132,14 @@ static bool tok_eq(const char *json, const jsmntok_t *t, const char *s) {
     return (int)strlen(s) == len && strncmp(json + t->start, s, (size_t)len) == 0;
 }
 
-// Copies and unescapes a JSON string token into `out`.
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Copies and unescapes a JSON string token into `out` (including \uXXXX BMP escapes).
 static void tok_unescape_str(const char *json, const jsmntok_t *t, char *out, size_t out_len) {
     if (!out || out_len == 0) return;
     size_t dst = 0;
@@ -192,6 +172,40 @@ static void tok_unescape_str(const char *json, const jsmntok_t *t, char *out, si
                 case 't':
                     out[dst++] = '\t';
                     break;
+                case 'u':
+                    if (i + 4 < t->end) {
+                        int h0 = hex_val(json[i + 1]);
+                        int h1 = hex_val(json[i + 2]);
+                        int h2 = hex_val(json[i + 3]);
+                        int h3 = hex_val(json[i + 4]);
+                        if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                            unsigned int cp = (unsigned int)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                            i += 4;
+                            if (cp == 0) {
+                                // Skip embedded NUL to avoid truncating C strings prematurely
+                            } else if (cp < 0x80) {
+                                out[dst++] = (char)cp;
+                            } else if (cp < 0x800) {
+                                if (dst + 2 < out_len) {
+                                    out[dst++] = (char)(0xC0 | (cp >> 6));
+                                    out[dst++] = (char)(0x80 | (cp & 0x3F));
+                                } else {
+                                    i = t->end; // stop cleanly without partial UTF-8 sequence
+                                }
+                            } else {
+                                if (dst + 3 < out_len) {
+                                    out[dst++] = (char)(0xE0 | (cp >> 12));
+                                    out[dst++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                                    out[dst++] = (char)(0x80 | (cp & 0x3F));
+                                } else {
+                                    i = t->end;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    out[dst++] = 'u';
+                    break;
                 default:
                     out[dst++] = json[i];
                     break;
@@ -210,6 +224,7 @@ static bool tok_parse_i64(const char *json, const jsmntok_t *t, int64_t *out) {
     char tmp[32];
     memcpy(tmp, json + t->start, (size_t)len);
     tmp[len] = '\0';
+    if (tmp[0] != '-' && (tmp[0] < '0' || tmp[0] > '9')) return false;
     char *end = NULL;
     errno = 0;
     long long v = strtoll(tmp, &end, 10);
@@ -226,15 +241,34 @@ static bool tok_parse_u32(const char *json, const jsmntok_t *t, uint32_t *out) {
 }
 
 static bool tok_parse_u16_hex_or_dec(const char *json, const jsmntok_t *t, uint16_t *out) {
+    if (t->type != JSMN_STRING && t->type != JSMN_PRIMITIVE) return false;
     int len = t->end - t->start;
     if (len <= 0 || len >= 16) return false;
     char tmp[16];
     memcpy(tmp, json + t->start, (size_t)len);
     tmp[len] = '\0';
+
+    // Reject signs, leading whitespace, and octal ambiguity by checking prefix explicitly.
+    if (tmp[0] < '0' || tmp[0] > '9') return false;
+    int base = 10;
+    const char *digits = tmp;
+    if (len >= 2 && tmp[0] == '0' && (tmp[1] == 'x' || tmp[1] == 'X')) {
+        if (len < 3) return false;
+        base = 16;
+        digits = tmp + 2;
+        for (const char *p = digits; *p; p++) {
+            if (hex_val(*p) < 0) return false;
+        }
+    } else {
+        for (const char *p = digits; *p; p++) {
+            if (*p < '0' || *p > '9') return false;
+        }
+    }
+
     char *end = NULL;
     errno = 0;
-    unsigned long v = strtoul(tmp, &end, 0);
-    if (errno != 0 || end != tmp + len || v > 0xFFFFUL) return false;
+    unsigned long v = strtoul(digits, &end, base);
+    if (errno != 0 || *end != '\0' || v > 0xFFFFUL) return false;
     *out = (uint16_t)v;
     return true;
 }
@@ -263,10 +297,13 @@ static int trim_line_len(const char *line, int len) {
     return len;
 }
 
-static jsmntok_t *tokenize_line(const char *line, int len, int *out_count) {
+static jsmntok_t *tokenize_object(const char *json, int len, int *out_count) {
+    // Reject embedded NUL bytes, which would cause jsmn to stop parsing early.
+    if (memchr(json, '\0', (size_t)len) != NULL) return NULL;
+
     jsmn_parser p;
     jsmn_init(&p);
-    int needed = jsmn_parse(&p, line, (size_t)len, NULL, 0);
+    int needed = jsmn_parse(&p, json, (size_t)len, NULL, 0);
     if (needed < 1 || needed > MAX_PROTO_TOK) {
         APP_LOGW(TAG, "JSON tokenize rejected (tokens=%d)", needed);
         return NULL;
@@ -274,13 +311,63 @@ static jsmntok_t *tokenize_line(const char *line, int len, int *out_count) {
     jsmntok_t *toks = (jsmntok_t *)malloc((size_t)needed * sizeof(jsmntok_t));
     if (!toks) return NULL;
     jsmn_init(&p);
-    int r = jsmn_parse(&p, line, (size_t)len, toks, (unsigned int)needed);
+    int r = jsmn_parse(&p, json, (size_t)len, toks, (unsigned int)needed);
     if (r < 1 || toks[0].type != JSMN_OBJECT) {
+        free(toks);
+        return NULL;
+    }
+    // Reject trailing or concatenated tokens after the single root object.
+    if (tok_skip(toks, 0, r) != r) {
         free(toks);
         return NULL;
     }
     *out_count = r;
     return toks;
+}
+
+// Validates that `json` is a single JSON object with no control bytes, then
+// appends it minified (unquoted whitespace stripped) so the NDJSON line stays
+// strictly single-line.
+static bool bw_json_minified_object(buf_writer_t *w, const char *json, int len) {
+    if (!json || len <= 0) return false;
+    int r = 0;
+    jsmntok_t *toks = tokenize_object(json, len, &r);
+    if (!toks) return false;
+    int obj_start = toks[0].start;
+    int obj_end = toks[0].end;
+    free(toks);
+
+    bool in_str = false;
+    bool escaped = false;
+    int written = 0;
+    for (int i = obj_start; i < obj_end; i++) {
+        unsigned char c = (unsigned char)json[i];
+        if (in_str) {
+            if (c < 0x20) return false;
+            bw_putc(w, (char)c);
+            written++;
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+        } else {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if (c < 0x20) return false;
+            if (c == '"') in_str = true;
+            bw_putc(w, (char)c);
+            written++;
+        }
+        if (w->overflow) return false;
+    }
+    return written >= 2 && !in_str && !escaped;
+}
+
+// Validates that an object entry at `idx` has a string key with a single value child.
+static bool valid_kv(const jsmntok_t *toks, int idx, int r) {
+    return idx + 1 < r && toks[idx].type == JSMN_STRING && toks[idx].size == 1;
 }
 
 // ── C6-side: parse commands ────────────────────────────────────────────────
@@ -292,12 +379,16 @@ bool uart_proto_parse_cmd(const char *line, int len, uart_cmd_t *out) {
     if (len <= 0 || len > UART_PROTO_MAX_LINE) return false;
 
     int r = 0;
-    jsmntok_t *toks = tokenize_line(line, len, &r);
+    jsmntok_t *toks = tokenize_object(line, len, &r);
     if (!toks) return false;
 
-    // First pass: resolve command "type" before populating the union
+    // First pass: verify object key-value structure and resolve command "type".
     int idx = 1;
-    for (int f = 0; f < toks[0].size && idx + 1 < r; f++) {
+    for (int f = 0; f < toks[0].size; f++) {
+        if (!valid_kv(toks, idx, r)) {
+            free(toks);
+            return false;
+        }
         if (tok_eq(line, &toks[idx], "type") && toks[idx + 1].type == JSMN_STRING) {
             const jsmntok_t *val = &toks[idx + 1];
             if (tok_eq(line, val, "ping")) {
@@ -313,7 +404,6 @@ bool uart_proto_parse_cmd(const char *line, int len, uart_cmd_t *out) {
             } else if (tok_eq(line, val, "get_status")) {
                 out->type = UART_CMD_GET_STATUS;
             }
-            break;
         }
         idx = tok_skip(toks, idx, r);
     }
@@ -331,12 +421,15 @@ bool uart_proto_parse_cmd(const char *line, int len, uart_cmd_t *out) {
     bool have_temp = false;
 
     idx = 1;
-    for (int f = 0; f < toks[0].size && idx + 1 < r; f++) {
+    for (int f = 0; f < toks[0].size; f++) {
         const jsmntok_t *key = &toks[idx];
         const jsmntok_t *val = &toks[idx + 1];
 
         if (tok_eq(line, key, "id")) {
-            tok_parse_u32(line, val, &out->id);
+            if (!tok_parse_u32(line, val, &out->id)) {
+                free(toks);
+                return false;
+            }
         } else {
             switch (out->type) {
                 case UART_CMD_SET_TIME:
@@ -491,6 +584,7 @@ int uart_proto_build_status(char *buf, size_t size, const uart_status_t *st) {
               (unsigned int)st->permit_join_rem, (unsigned int)st->pan_id, (unsigned int)st->channel);
 
     int dev_n = st->device_count;
+    if (dev_n < 0) dev_n = 0;
     if (dev_n > MAX_DEVICES) dev_n = MAX_DEVICES;
     for (int i = 0; i < dev_n; i++) {
         const uart_device_status_t *d = &st->devices[i];
@@ -523,6 +617,7 @@ int uart_proto_build_status(char *buf, size_t size, const uart_status_t *st) {
 
     bw_puts(&w, "],\"unknown\":[");
     int unk_n = st->unknown_count;
+    if (unk_n < 0) unk_n = 0;
     if (unk_n > UART_PROTO_MAX_UNKNOWN) unk_n = UART_PROTO_MAX_UNKNOWN;
     for (int i = 0; i < unk_n; i++) {
         const uart_unknown_device_t *u = &st->unknown[i];
@@ -564,7 +659,7 @@ int uart_proto_build_set_config(char *buf, size_t size, uint32_t id, const char 
     buf_writer_t w;
     bw_init(&w, buf, size);
     bw_printf(&w, "{\"type\":\"set_config\",\"id\":%" PRIu32 ",\"config\":", id);
-    if (!bw_json_minified(&w, config_json, config_len)) return -1;
+    if (!bw_json_minified_object(&w, config_json, config_len)) return -1;
     bw_putc(&w, '}');
     return bw_finish_line(&w);
 }
@@ -626,14 +721,15 @@ int uart_proto_build_get_status(char *buf, size_t size, uint32_t id) {
 
 // ── C3-side: parse messages ────────────────────────────────────────────────
 
-static void parse_status_device(const char *line, const jsmntok_t *toks, int r, int obj,
+static bool parse_status_device(const char *line, const jsmntok_t *toks, int r, int obj,
                                 uart_device_status_t *dev) {
     memset(dev, 0, sizeof(*dev));
     dev->target = UART_PROTO_TEMP_INVALID;
     dev->local_temp = UART_PROTO_TEMP_INVALID;
 
     int idx = obj + 1;
-    for (int f = 0; f < toks[obj].size && idx + 1 < r; f++) {
+    for (int f = 0; f < toks[obj].size; f++) {
+        if (!valid_kv(toks, idx, r)) return false;
         const jsmntok_t *k = &toks[idx];
         const jsmntok_t *v = &toks[idx + 1];
         if (tok_eq(line, k, "name") && v->type == JSMN_STRING) {
@@ -666,13 +762,15 @@ static void parse_status_device(const char *line, const jsmntok_t *toks, int r, 
         }
         idx = tok_skip(toks, idx, r);
     }
+    return true;
 }
 
-static void parse_status_unknown(const char *line, const jsmntok_t *toks, int r, int obj,
+static bool parse_status_unknown(const char *line, const jsmntok_t *toks, int r, int obj,
                                  uart_unknown_device_t *unk) {
     memset(unk, 0, sizeof(*unk));
     int idx = obj + 1;
-    for (int f = 0; f < toks[obj].size && idx + 1 < r; f++) {
+    for (int f = 0; f < toks[obj].size; f++) {
+        if (!valid_kv(toks, idx, r)) return false;
         const jsmntok_t *k = &toks[idx];
         const jsmntok_t *v = &toks[idx + 1];
         if (tok_eq(line, k, "ieee") && v->type == JSMN_STRING) {
@@ -686,6 +784,7 @@ static void parse_status_unknown(const char *line, const jsmntok_t *toks, int r,
         }
         idx = tok_skip(toks, idx, r);
     }
+    return true;
 }
 
 bool uart_proto_parse_msg(const char *line, int len, uart_msg_t *out) {
@@ -695,12 +794,16 @@ bool uart_proto_parse_msg(const char *line, int len, uart_msg_t *out) {
     if (len <= 0 || len > UART_PROTO_MAX_LINE) return false;
 
     int r = 0;
-    jsmntok_t *toks = tokenize_line(line, len, &r);
+    jsmntok_t *toks = tokenize_object(line, len, &r);
     if (!toks) return false;
 
-    // First pass: find message "type" so we populate the right union branch cleanly
+    // First pass: validate key-value structure and find message "type".
     int idx = 1;
-    for (int f = 0; f < toks[0].size && idx + 1 < r; f++) {
+    for (int f = 0; f < toks[0].size; f++) {
+        if (!valid_kv(toks, idx, r)) {
+            free(toks);
+            return false;
+        }
         if (tok_eq(line, &toks[idx], "type") && toks[idx + 1].type == JSMN_STRING) {
             const jsmntok_t *v = &toks[idx + 1];
             if (tok_eq(line, v, "ack")) {
@@ -712,7 +815,6 @@ bool uart_proto_parse_msg(const char *line, int len, uart_msg_t *out) {
             } else if (tok_eq(line, v, "status")) {
                 out->type = UART_MSG_STATUS;
             }
-            break;
         }
         idx = tok_skip(toks, idx, r);
     }
@@ -727,14 +829,17 @@ bool uart_proto_parse_msg(const char *line, int len, uart_msg_t *out) {
     bool have_event_ieee = false;
 
     idx = 1;
-    for (int f = 0; f < toks[0].size && idx + 1 < r; f++) {
+    for (int f = 0; f < toks[0].size; f++) {
         const jsmntok_t *k = &toks[idx];
         const jsmntok_t *v = &toks[idx + 1];
 
         switch (out->type) {
             case UART_MSG_ACK:
                 if (tok_eq(line, k, "id")) {
-                    tok_parse_u32(line, v, &out->data.ack.id);
+                    if (!tok_parse_u32(line, v, &out->data.ack.id)) {
+                        free(toks);
+                        return false;
+                    }
                 } else if (tok_eq(line, k, "ok")) {
                     have_ack_ok = tok_parse_bool(line, v, &out->data.ack.ok);
                 } else if (tok_eq(line, k, "err") && v->type == JSMN_STRING) {
@@ -745,7 +850,9 @@ bool uart_proto_parse_msg(const char *line, int len, uart_msg_t *out) {
             case UART_MSG_HELLO:
                 if (tok_eq(line, k, "proto")) {
                     int64_t pr = 0;
-                    if (tok_parse_i64(line, v, &pr)) out->data.hello.proto = (int)pr;
+                    if (tok_parse_i64(line, v, &pr) && pr > 0 && pr <= INT_MAX) {
+                        out->data.hello.proto = (int)pr;
+                    }
                 } else if (tok_eq(line, k, "pan_id")) {
                     tok_parse_u16_hex_or_dec(line, v, &out->data.hello.pan_id);
                 } else if (tok_eq(line, k, "channel")) {
@@ -780,7 +887,10 @@ bool uart_proto_parse_msg(const char *line, int len, uart_msg_t *out) {
 
             case UART_MSG_STATUS:
                 if (tok_eq(line, k, "id")) {
-                    tok_parse_u32(line, v, &out->data.status.id);
+                    if (!tok_parse_u32(line, v, &out->data.status.id)) {
+                        free(toks);
+                        return false;
+                    }
                 } else if (tok_eq(line, k, "uptime")) {
                     tok_parse_u32(line, v, &out->data.status.uptime);
                 } else if (tok_eq(line, k, "time_valid")) {
@@ -802,8 +912,11 @@ bool uart_proto_parse_msg(const char *line, int len, uart_msg_t *out) {
                     int elem = arr + 1;
                     for (int d = 0; d < toks[arr].size && elem < r && out->data.status.device_count < MAX_DEVICES; d++) {
                         if (toks[elem].type == JSMN_OBJECT) {
-                            parse_status_device(line, toks, r, elem,
-                                                &out->data.status.devices[out->data.status.device_count++]);
+                            if (!parse_status_device(line, toks, r, elem,
+                                                     &out->data.status.devices[out->data.status.device_count++])) {
+                                free(toks);
+                                return false;
+                            }
                         }
                         elem = tok_skip(toks, elem, r);
                     }
@@ -814,8 +927,11 @@ bool uart_proto_parse_msg(const char *line, int len, uart_msg_t *out) {
                          u < toks[arr].size && elem < r && out->data.status.unknown_count < UART_PROTO_MAX_UNKNOWN;
                          u++) {
                         if (toks[elem].type == JSMN_OBJECT) {
-                            parse_status_unknown(line, toks, r, elem,
-                                                 &out->data.status.unknown[out->data.status.unknown_count++]);
+                            if (!parse_status_unknown(line, toks, r, elem,
+                                                      &out->data.status.unknown[out->data.status.unknown_count++])) {
+                                free(toks);
+                                return false;
+                            }
                         }
                         elem = tok_skip(toks, elem, r);
                     }
