@@ -74,3 +74,6 @@ bool valve_set_override(bool all, const uint8_t ieee[8], uart_override_mode_t mo
 
 /** Snapshots current coordinator, valve, and unknown-device state into `out`. */
 void valve_get_status(uint32_t req_id, uart_status_t *out);
+
+/** Returns true once at least one valid configuration has been loaded. */
+bool valve_has_config(void);

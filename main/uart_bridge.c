@@ -72,7 +72,11 @@ static void uart_send_raw(const char *buf, int len) {
 
 static void send_ack(char *tx_buf, size_t tx_cap, uint32_t id, bool ok, const char *err) {
     int n = uart_proto_build_ack(tx_buf, tx_cap, id, ok, err);
-    if (n > 0) uart_send_raw(tx_buf, n);
+    if (n > 0) {
+        uart_send_raw(tx_buf, n);
+    } else {
+        ESP_LOGW(TAG, "Failed to serialize ACK frame");
+    }
 }
 
 static void send_status_snapshot(char *tx_buf, size_t tx_cap, uint32_t req_id) {
@@ -81,7 +85,11 @@ static void send_status_snapshot(char *tx_buf, size_t tx_cap, uint32_t req_id) {
     valve_get_status(req_id, st);
     int n = uart_proto_build_status(tx_buf, tx_cap, st);
     free(st);
-    if (n > 0) uart_send_raw(tx_buf, n);
+    if (n > 0) {
+        uart_send_raw(tx_buf, n);
+    } else {
+        ESP_LOGW(TAG, "Failed to serialize status frame");
+    }
 }
 
 // ── NVS config persistence ─────────────────────────────────────────────────
@@ -94,6 +102,23 @@ static bool save_config_to_nvs(const char *json, int len) {
         ESP_LOGW(TAG, "nvs_open failed: %s", esp_err_to_name(err));
         return false;
     }
+
+    // Avoid unnecessary flash wear when the companion re-sends the exact same config.
+    size_t existing_len = 0;
+    if (nvs_get_blob(h, VALVE_NVS_KEY_JSON, NULL, &existing_len) == ESP_OK &&
+        existing_len == (size_t)len) {
+        char *existing = (char *)malloc(existing_len);
+        if (existing) {
+            bool same = (nvs_get_blob(h, VALVE_NVS_KEY_JSON, existing, &existing_len) == ESP_OK &&
+                         memcmp(existing, json, existing_len) == 0);
+            free(existing);
+            if (same) {
+                nvs_close(h);
+                return true;
+            }
+        }
+    }
+
     err = nvs_set_blob(h, VALVE_NVS_KEY_JSON, json, (size_t)len);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
@@ -115,6 +140,7 @@ bool uart_bridge_load_saved_config(void) {
     size_t required = 0;
     err = nvs_get_blob(h, VALVE_NVS_KEY_JSON, NULL, &required);
     if (err != ESP_OK || required == 0 || required > VALVE_NVS_MAX_CONFIG_SIZE) {
+        ESP_LOGW(TAG, "Ignoring NVS config blob (err=%s, len=%u)", esp_err_to_name(err), (unsigned int)required);
         nvs_close(h);
         return false;
     }
@@ -128,6 +154,7 @@ bool uart_bridge_load_saved_config(void) {
     err = nvs_get_blob(h, VALVE_NVS_KEY_JSON, buf, &required);
     nvs_close(h);
     if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to read NVS config blob: %s", esp_err_to_name(err));
         free(buf);
         return false;
     }
@@ -225,7 +252,7 @@ static void handle_command(const char *line, int len, char *tx_buf, size_t tx_ca
 
         case UART_CMD_PERMIT_JOIN: {
             bool ok = valve_permit_join(cmd.data.permit_join.seconds);
-            send_ack(tx_buf, tx_cap, cmd.id, ok, ok ? NULL : "zigbee_not_ready");
+            send_ack(tx_buf, tx_cap, cmd.id, ok, ok ? NULL : "permit_join_failed");
             break;
         }
 
@@ -270,6 +297,7 @@ static void uart_rx_task(void *pvParameters) {
 
         for (int i = 0; i < n; i++) {
             char c = (char)chunk[i];
+            if (c == '\r') continue;
             if (c == '\n') {
                 if (!discarding && line_len > 0) {
                     line_buf[line_len] = '\0';
@@ -304,7 +332,7 @@ static void uart_tx_task(void *pvParameters) {
     if (boot_st) {
         valve_get_status(0, boot_st);
         int n = uart_proto_build_hello(tx_buf, UART_PROTO_MAX_LINE, boot_st->pan_id, boot_st->channel,
-                                       boot_st->device_count > 0, boot_st->time_valid);
+                                       valve_has_config(), boot_st->time_valid);
         free(boot_st);
         if (n > 0) uart_send_raw(tx_buf, n);
     }
@@ -337,8 +365,7 @@ static void uart_tx_task(void *pvParameters) {
                     break;
             }
         } else {
-            // Periodic heartbeat status push
-            atomic_store(&s_status_pending, false);
+            // Periodic heartbeat status push (do not touch s_status_pending to avoid racing a producer)
             send_status_snapshot(tx_buf, UART_PROTO_MAX_LINE, 0);
         }
     }
@@ -363,6 +390,7 @@ void uart_bridge_start(void) {
     ESP_ERROR_CHECK(uart_param_config(port, &cfg));
     ESP_ERROR_CHECK(uart_set_pin(port, CONFIG_VALVE_UART_TX_GPIO, CONFIG_VALVE_UART_RX_GPIO,
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    uart_flush_input(port);
 
     const valve_event_hooks_t hooks = {
         .on_zb_ready = hook_on_zb_ready,
@@ -374,6 +402,6 @@ void uart_bridge_start(void) {
     ESP_LOGI(TAG, "Companion UART%d ready (TX=%d RX=%d baud=%d)",
              (int)port, CONFIG_VALVE_UART_TX_GPIO, CONFIG_VALVE_UART_RX_GPIO, CONFIG_VALVE_UART_BAUD);
 
-    xTaskCreate(uart_rx_task, "uart_rx", 6144, NULL, 5, NULL);
-    xTaskCreate(uart_tx_task, "uart_tx", 4096, NULL, 4, NULL);
+    configASSERT(xTaskCreate(uart_rx_task, "uart_rx", 6144, NULL, 5, NULL) == pdPASS);
+    configASSERT(xTaskCreate(uart_tx_task, "uart_tx", 4096, NULL, 4, NULL) == pdPASS);
 }

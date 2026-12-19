@@ -613,6 +613,13 @@ void valve_get_status(uint32_t req_id, uart_status_t *out) {
     xSemaphoreGive(s_state_mutex);
 }
 
+bool valve_has_config(void) {
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    bool has = s_has_config;
+    xSemaphoreGive(s_state_mutex);
+    return has;
+}
+
 // 2. CHRONOTHERMOSTAT TASK (checks schedules for all devices)
 void chronothermostat_task(void *pvParameters) {
     struct tm timeinfo;
@@ -1138,7 +1145,11 @@ void app_main(void) {
     gpio_set_level(BOARD_LED_GPIO, 0);
 
     // PHASE 1: NVS
+#if CONFIG_VALVE_MODE_STANDALONE
+    ESP_LOGI(TAG, "[1/6] Initializing NVS...");
+#else
     ESP_LOGI(TAG, "Initializing NVS...");
+#endif
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
