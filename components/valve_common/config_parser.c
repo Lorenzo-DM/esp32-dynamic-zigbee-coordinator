@@ -18,12 +18,48 @@ int g_device_count = 0;
 
 // ── jsmn Helpers ──────────────────────────────────────────────────────────
 
-// Copies a token's text into a C-string buffer
+// Copies a token's text into a C-string buffer, unescaping JSON string escapes
 static void tok_str(const char *json, const jsmntok_t *t, char *out, size_t out_len) {
-    int len = t->end - t->start;
-    if (len >= (int)out_len) len = (int)out_len - 1;
-    memcpy(out, json + t->start, len);
-    out[len] = '\0';
+    if (!out || out_len == 0) return;
+    size_t dst = 0;
+    for (int i = t->start; i < t->end && dst + 1 < out_len; i++) {
+        char c = json[i];
+        if (t->type == JSMN_STRING && c == '\\' && i + 1 < t->end) {
+            i++;
+            switch (json[i]) {
+                case '"':
+                    out[dst++] = '"';
+                    break;
+                case '\\':
+                    out[dst++] = '\\';
+                    break;
+                case '/':
+                    out[dst++] = '/';
+                    break;
+                case 'b':
+                    out[dst++] = '\b';
+                    break;
+                case 'f':
+                    out[dst++] = '\f';
+                    break;
+                case 'n':
+                    out[dst++] = '\n';
+                    break;
+                case 'r':
+                    out[dst++] = '\r';
+                    break;
+                case 't':
+                    out[dst++] = '\t';
+                    break;
+                default:
+                    out[dst++] = json[i];
+                    break;
+            }
+        } else {
+            out[dst++] = c;
+        }
+    }
+    out[dst] = '\0';
 }
 
 // Compares a token with a string literal
@@ -82,6 +118,12 @@ bool config_parse_ieee(const char *str, uint8_t *ieee_out) {
         return true;
     }
     return false;
+}
+
+void config_format_ieee(const uint8_t ieee[8], char out[17]) {
+    snprintf(out, 17, "%02x%02x%02x%02x%02x%02x%02x%02x",
+             ieee[7], ieee[6], ieee[5], ieee[4],
+             ieee[3], ieee[2], ieee[1], ieee[0]);
 }
 
 // ── Main JSON Parser ────────────────────────────────────────────────
@@ -190,20 +232,42 @@ static void parse_device(const char *json, const jsmntok_t *toks, int r, int obj
     }
 }
 
-bool config_parse_json(const char *json, int len) {
-    static jsmntok_t toks[MAX_TOK];
+bool config_parse_json_into(const char *json, int len, device_config_t *out_devices, int max_devices,
+                            int *out_count) {
+    if (!json || len <= 0 || !out_devices || max_devices <= 0 || !out_count) return false;
+
     jsmn_parser p;
     jsmn_init(&p);
-    int r = jsmn_parse(&p, json, len, toks, MAX_TOK);
-    if (r < 0) {
-        APP_LOGE(TAG, "jsmn parse error: %d (config too large for MAX_TOK=%d?)", r, MAX_TOK);
+    int needed = jsmn_parse(&p, json, (size_t)len, NULL, 0);
+    if (needed < 0) {
+        APP_LOGE(TAG, "jsmn parse error: %d", needed);
+        return false;
+    }
+    if (needed > MAX_TOK) {
+        APP_LOGE(TAG, "config too large: %d tokens (max %d)", needed, MAX_TOK);
+        return false;
+    }
+    if (needed < 1) {
+        APP_LOGE(TAG, "empty JSON");
         return false;
     }
 
-    g_device_count = 0;
+    jsmntok_t *toks = (jsmntok_t *)malloc((size_t)needed * sizeof(jsmntok_t));
+    if (!toks) {
+        APP_LOGE(TAG, "out of memory allocating %d tokens", needed);
+        return false;
+    }
 
+    jsmn_init(&p);
+    int r = jsmn_parse(&p, json, (size_t)len, toks, (unsigned int)needed);
+    if (r < 0) {
+        APP_LOGE(TAG, "jsmn parse error: %d", r);
+        free(toks);
+        return false;
+    }
     if (r < 1 || toks[0].type != JSMN_OBJECT) {
         APP_LOGE(TAG, "JSON root is not an object");
+        free(toks);
         return false;
     }
 
@@ -219,28 +283,42 @@ bool config_parse_json(const char *json, int len) {
     }
     if (devices_arr < 0) {
         APP_LOGE(TAG, "'devices' field not found in JSON");
+        free(toks);
         return false;
     }
 
+    int count = 0;
     idx = devices_arr + 1; // first element of the array
-    for (int d = 0; d < toks[devices_arr].size && idx < r && g_device_count < MAX_DEVICES; d++) {
+    for (int d = 0; d < toks[devices_arr].size && idx < r && count < max_devices; d++) {
         if (toks[idx].type == JSMN_OBJECT) {
-            device_config_t *dev = &g_devices[g_device_count];
+            device_config_t *dev = &out_devices[count];
             parse_device(json, toks, r, idx, dev);
 
+            char ieee_str[17];
+            config_format_ieee(dev->ieee_addr, ieee_str);
             APP_LOGI(TAG,
-                     "  [%d] '%s' ieee=%02x%02x%02x%02x%02x%02x%02x%02x enabled=%s temp_high=%d temp_low=%d scheds=%d",
-                     g_device_count, dev->name,
-                     dev->ieee_addr[7], dev->ieee_addr[6], dev->ieee_addr[5], dev->ieee_addr[4],
-                     dev->ieee_addr[3], dev->ieee_addr[2], dev->ieee_addr[1], dev->ieee_addr[0],
+                     "  [%d] '%s' ieee=%s enabled=%s temp_high=%d temp_low=%d scheds=%d",
+                     count, dev->name, ieee_str,
                      dev->enabled ? "YES" : "NO",
                      dev->temp_high, dev->temp_low, dev->schedule_count);
 
-            g_device_count++;
+            count++;
         }
         idx = tok_skip(toks, idx, r);
     }
 
+    free(toks);
+    *out_count = count;
+    return true;
+}
+
+bool config_parse_json(const char *json, int len) {
+    g_device_count = 0;
+    int count = 0;
+    if (!config_parse_json_into(json, len, g_devices, MAX_DEVICES, &count)) {
+        return false;
+    }
+    g_device_count = count;
     return g_device_count > 0;
 }
 

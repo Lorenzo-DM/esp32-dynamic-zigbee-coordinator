@@ -1,0 +1,6 @@
+# Overlay defaults for Companion (UART bridge to ESP32-C3) mode on ESP32-C6.
+# Usage:
+#   idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.companion" set-target esp32c6 build flash
+CONFIG_VALVE_MODE_COMPANION=y
+CONFIG_VALVE_ZB_SCAN_ALL_CHANNELS=n
+CONFIG_VALVE_ZB_PRIMARY_CHANNEL=25

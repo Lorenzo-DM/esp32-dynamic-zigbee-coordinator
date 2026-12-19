@@ -1,5 +1,21 @@
 menu "Valve Regulator Configuration"
 
+    choice VALVE_CONTROL_MODE
+        prompt "Coordinator control mode"
+        default VALVE_MODE_STANDALONE
+        help
+            Standalone connects to Wi-Fi at boot to sync SNTP and download config.json
+            before shutting Wi-Fi down for Zigbee.
+            Companion disables Wi-Fi/HTTP/SNTP on the ESP32-C6 and communicates with an
+            ESP32-C3 web companion over UART.
+
+        config VALVE_MODE_STANDALONE
+            bool "Standalone (Wi-Fi + HTTP at boot)"
+
+        config VALVE_MODE_COMPANION
+            bool "Companion (UART bridge to ESP32-C3)"
+    endchoice
+
     config VALVE_LED_GPIO
         int "Status LED GPIO number"
         default 15
@@ -62,6 +78,7 @@ menu "Valve Regulator Configuration"
 
     config VALVE_DEGRADED_RESTART_MINUTES
         int "Restart after degraded boot (minutes)"
+        depends on VALVE_MODE_STANDALONE
         default 30
         range 0 1440
         help
@@ -71,6 +88,7 @@ menu "Valve Regulator Configuration"
 
     config VALVE_NTP_SERVER
         string "SNTP server"
+        depends on VALVE_MODE_STANDALONE
         default "pool.ntp.org"
         help
             Hostname of the NTP server used for time synchronization.
@@ -80,5 +98,45 @@ menu "Valve Regulator Configuration"
         default "CET-1CEST,M3.5.0,M10.5.0/3"
         help
             POSIX TZ string applied via setenv("TZ", ...). Default is Central European Time.
+
+    menu "Companion UART Link"
+        depends on VALVE_MODE_COMPANION
+
+        config VALVE_UART_PORT
+            int "UART port number"
+            default 1
+            range 0 1
+            help
+                UART peripheral connected to the ESP32-C3 companion (UART1 keeps UART0/USB free for logs).
+
+        config VALVE_UART_TX_GPIO
+            int "UART TX GPIO number"
+            default 6
+            range 0 30
+            help
+                ESP32-C6 TX pin (connect to ESP32-C3 RX). Default GPIO6 avoids C6 strapping pins.
+
+        config VALVE_UART_RX_GPIO
+            int "UART RX GPIO number"
+            default 7
+            range 0 30
+            help
+                ESP32-C6 RX pin (connect to ESP32-C3 TX). Default GPIO7 avoids C6 strapping pins.
+
+        config VALVE_UART_BAUD
+            int "UART baud rate"
+            default 115200
+            range 9600 921600
+            help
+                Baud rate for the NDJSON link (must match the ESP32-C3 companion).
+
+        config VALVE_UART_STATUS_INTERVAL_SEC
+            int "Periodic status push interval (seconds)"
+            default 30
+            range 5 300
+            help
+                How often the C6 pushes a heartbeat status snapshot to the C3 companion.
+
+    endmenu
 
 endmenu

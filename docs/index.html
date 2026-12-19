@@ -12,8 +12,8 @@
       }
     } catch (_) {}
   </script>
-  <title>ESP32-C6 Zigbee Coordinator — Web Flasher</title>
-  <meta name="description" content="Install ESP32-C6 Zigbee Valve Regulator Coordinator firmware, configure Wi-Fi/NVS settings, and inspect live serial logs via Web Serial.">
+  <title>Zigbee Valve Coordinator — Web Flasher</title>
+  <meta name="description" content="Install the ESP32-C6 (Standalone or Companion) or ESP32-C3 Web Companion Zigbee Valve Regulator firmware, configure Wi-Fi/NVS settings, and inspect live serial logs via Web Serial.">
   <link rel="stylesheet" href="./styles.css">
   <script type="module" async src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 </head>
@@ -24,7 +24,7 @@
     <div class="header-inner">
       <div class="brand">
         <span class="brand-title">Zigbee Coordinator</span>
-        <span class="brand-chip">ESP32-C6</span>
+        <span class="brand-chip">ESP32-C6 / C3</span>
       </div>
 
       <div class="header-actions">
@@ -105,11 +105,21 @@
           <div class="panel-head">
             <h1>Install Firmware</h1>
             <p class="panel-lead">
-              Connect your ESP32-C6 via USB, choose a firmware release, and flash directly from the browser.
+              Connect your board via USB, choose the firmware for it and a release, and flash directly from the browser.
             </p>
           </div>
 
           <div class="surface-block">
+            <div class="field">
+              <label for="target-select">Firmware / board</label>
+              <select id="target-select" name="firmware_target" aria-describedby="target-desc">
+                <option value="c6-standalone" selected>ESP32-C6 — Standalone (Wi-Fi + URL)</option>
+                <option value="c6-companion">ESP32-C6 — Companion (UART, Zigbee only)</option>
+                <option value="c3-companion">ESP32-C3 — Web Companion (Web UI)</option>
+              </select>
+              <span id="target-desc" class="hint"></span>
+            </div>
+
             <div class="field">
               <div class="label-row">
                 <label for="version-select">Firmware version</label>
@@ -151,7 +161,7 @@
                 <a id="hosted-download-link" class="inline-link" href="./firmware/ha_valve_regulator-esp32c6.bin" download>
                   Download merged .bin
                 </a>
-                <button type="button" class="inline-link-btn" data-goto-tab="tab-configure">
+                <button type="button" id="next-configure-btn" class="inline-link-btn" data-goto-tab="tab-configure">
                   Next: Configure Wi-Fi &rarr;
                 </button>
               </div>
@@ -279,9 +289,20 @@
         <div class="panel-body panel-narrow">
           <div class="panel-head">
             <h1>Configure Device</h1>
-            <p class="panel-lead">
-              Write Wi-Fi credentials and your config repository URL directly to NVS. Zigbee pairings are preserved.
+            <p id="cfg-panel-lead" class="panel-lead">
+              Write the runtime settings of the selected firmware directly to NVS over USB. Zigbee pairings are preserved.
             </p>
+          </div>
+
+          <p id="cfg-target-line" class="status-note"></p>
+
+          <div id="cfg-none-note" class="surface-block" hidden>
+            <p>
+              <strong>No Wi-Fi or URL configuration is needed.</strong>
+              The ESP32-C6 Companion firmware only runs Zigbee: Wi-Fi, time and schedules are provided by the
+              ESP32-C3 Web Companion over the UART link.
+            </p>
+            <p class="hint">Select <strong>ESP32-C3 — Web Companion</strong> in the Install tab to configure its Wi-Fi.</p>
           </div>
 
           <form id="nvs-config-form" class="surface-block field-stack" novalidate>
@@ -323,7 +344,7 @@
               </div>
             </div>
 
-            <div class="field">
+            <div class="field" id="cfg-url-field">
               <label for="cfg-url">Config Base URL <span class="req" aria-hidden="true">*</span></label>
               <input
                 type="url"
@@ -341,6 +362,12 @@
                 Device fetches <code>&lt;BASE_URL&gt;/raw/branch/main/config.json</code> (Forgejo — keeps everything local).
               </span>
             </div>
+
+            <p id="nvs-c3-warning" class="banner banner-warning" hidden>
+              <strong>Note:</strong> Saving via USB replaces the entire NVS partition (<code>0x9000</code>), including
+              any schedule saved in the ESP32-C3 Web UI. To update Wi-Fi without erasing the schedule, use
+              <strong>Send via Serial</strong> in Advanced options.
+            </p>
 
             <p id="nvs-error" class="field-error" role="alert" hidden></p>
             <p id="nvs-status" class="status-note" role="status" aria-live="polite" hidden></p>
@@ -522,12 +549,12 @@
             id="log-viewport"
             class="log-viewport"
             role="log"
-            aria-label="ESP32-C6 serial output"
+            aria-label="Device serial output"
             aria-live="off"
             tabindex="0"
           >
             <div class="log-empty" id="log-empty">
-              Connect your ESP32-C6 over USB and select <strong>Connect</strong> to stream live output.
+              Connect your ESP32 board over USB and select <strong>Connect</strong> to stream live output.
               Use <strong>Reset</strong> after connecting to capture the full boot sequence.
             </div>
             <div id="log-lines" class="log-lines"></div>
@@ -544,7 +571,7 @@
 
   <footer class="site-footer">
     <p>
-      ESP32-C6 Zigbee Coordinator &middot;
+      Zigbee Valve Coordinator (ESP32-C6 / ESP32-C3) &middot;
       <a href="https://esphome.github.io/esp-web-tools/" target="_blank" rel="noopener noreferrer">ESP Web Tools</a> &middot;
       <a href="https://github.com/espressif/esptool-js" target="_blank" rel="noopener noreferrer">esptool-js</a>
     </p>

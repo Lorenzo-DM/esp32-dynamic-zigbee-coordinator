@@ -50,7 +50,7 @@ bool config_load_from_url(const char *url) {
         .url = url,
         .event_handler = http_event_handler,
         .timeout_ms = 10000,
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .crt_bundle_attach = esp_crt_bundle_attach, // validate HTTPS against the Mozilla CA bundle
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);

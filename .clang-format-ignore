@@ -1,2 +1,2 @@
 # Vendored third-party JSON tokenizer — keep upstream formatting.
-main/jsmn.h
+components/valve_common/include/jsmn.h

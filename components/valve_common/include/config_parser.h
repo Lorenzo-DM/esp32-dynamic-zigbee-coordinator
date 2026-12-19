@@ -60,6 +60,20 @@ bool config_parse_time(const char *s, int *hour, int *min);
 bool config_parse_ieee(const char *str, uint8_t *ieee_out);
 
 /**
+ * Formats a little-endian uint8_t[8] IEEE address into a 16-char lowercase hex string
+ * (MSB first, matching the JSON representation). `out` must hold at least 17 bytes.
+ */
+void config_format_ieee(const uint8_t ieee[8], char out[17]);
+
+/**
+ * Pure parser: populates caller-owned `out_devices` (up to `max_devices`) and `*out_count`
+ * without touching g_devices. Returns true if the JSON contains a valid "devices" array
+ * (even when empty, in which case *out_count == 0).
+ */
+bool config_parse_json_into(const char *json, int len, device_config_t *out_devices, int max_devices,
+                            int *out_count);
+
+/**
  * Parses the device list JSON and populates g_devices / g_device_count.
  * @return true if at least one device was loaded.
  */
