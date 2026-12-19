@@ -3,9 +3,9 @@
  * Licensed under the MIT License. See LICENSE file in the project root for full license information.
  */
 
+#include "app_config.h"
 #include "c6_link.h"
 #include "config_store.h"
-#include "secrets.h"
 #include "web_server.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -16,10 +16,12 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include <stdlib.h>
+#include <string.h>
 #include <sys/time.h>
 #include <time.h>
 
-static const char *TAG = DEVICE_NAME;
+static const char *TAG = "VALVE_WEB_C3";
+static app_config_t s_app_cfg;
 
 static void sntp_sync_cb(struct timeval *tv) {
     (void)tv;
@@ -50,7 +52,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     }
 }
 
-static void wifi_init_sta(void) {
+static void wifi_init_sta(const app_config_t *app_cfg) {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
@@ -66,14 +68,17 @@ static void wifi_init_sta(void) {
 
     wifi_config_t wifi_cfg = {
         .sta = {
-            .ssid = WIFI_SSID,
-            .password = WIFI_PASS,
             .threshold.rssi = -127,
             .scan_method = WIFI_FAST_SCAN,
             .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
             .threshold.authmode = WIFI_AUTH_OPEN,
         },
     };
+    memcpy(wifi_cfg.sta.ssid, app_cfg->wifi_ssid,
+           strnlen(app_cfg->wifi_ssid, sizeof(wifi_cfg.sta.ssid)));
+    memcpy(wifi_cfg.sta.password, app_cfg->wifi_pass,
+           strnlen(app_cfg->wifi_pass, sizeof(wifi_cfg.sta.password)));
+
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
@@ -87,10 +92,6 @@ static void sntp_init_clock(void) {
 }
 
 void app_main(void) {
-    ESP_LOGI(TAG, "=============================================");
-    ESP_LOGI(TAG, " ZIGBEE VALVE WEB COMPANION - ESP32-C3");
-    ESP_LOGI(TAG, "=============================================");
-
     // Configure TZ before spawning any tasks that call localtime_r().
     setenv("TZ", CONFIG_COMPANION_TIMEZONE, 1);
     tzset();
@@ -102,9 +103,24 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
+    app_config_init(&s_app_cfg);
+    TAG = s_app_cfg.device_name;
+    app_config_start_console_task();
+
+    ESP_LOGI(TAG, "=============================================");
+    ESP_LOGI(TAG, " ZIGBEE VALVE WEB COMPANION - ESP32-C3");
+    ESP_LOGI(TAG, "=============================================");
+
     config_store_init();
     c6_link_start();
-    wifi_init_sta();
+
+    if (!s_app_cfg.has_wifi) {
+        ESP_LOGW(TAG, "Wi-Fi not configured in NVS or secrets.h.");
+        ESP_LOGW(TAG, "=> Configure Wi-Fi via the Web Flasher (NVS) or serial console ('CFG SET ...') and reboot.");
+        return;
+    }
+
+    wifi_init_sta(&s_app_cfg);
     sntp_init_clock();
     web_server_start();
 }
