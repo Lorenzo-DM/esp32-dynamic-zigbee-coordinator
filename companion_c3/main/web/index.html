@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Zigbee Valve Regulator</title>
+  <style>
+    :root {
+      --bg-l: #f6f7f9; --bg-d: #111317;
+      --surface-l: #ffffff; --surface-d: #1a1d24;
+      --border-l: #dce1e8; --border-d: #2d3340;
+      --text-l: #171a21; --text-d: #eceff4;
+      --muted-l: #5c6573; --muted-d: #9aa3b2;
+      --brand-l: #1a66cc; --brand-d: #5ea0ff;
+      --brand-fg-l: #ffffff; --brand-fg-d: #0b1526;
+      --ok-l: #16794b; --ok-d: #4cd495;
+      --warn-l: #b45309; --warn-d: #f5b041;
+      --err-l: #c62828; --err-d: #ff7b7b;
+      --err-bg-l: #fdecec; --err-bg-d: #3b191d;
+
+      --bg: var(--bg-l);
+      --surface: var(--surface-l);
+      --border: var(--border-l);
+      --text: var(--text-l);
+      --muted: var(--muted-l);
+      --brand: var(--brand-l);
+      --brand-fg: var(--brand-fg-l);
+      --ok: var(--ok-l);
+      --warn: var(--warn-l);
+      --err: var(--err-l);
+      --err-bg: var(--err-bg-l);
+
+      color-scheme: light dark;
+      accent-color: var(--brand);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-d);
+        --surface: var(--surface-d);
+        --border: var(--border-d);
+        --text: var(--text-d);
+        --muted: var(--muted-d);
+        --brand: var(--brand-d);
+        --brand-fg: var(--brand-fg-d);
+        --ok: var(--ok-d);
+        --warn: var(--warn-d);
+        --err: var(--err-d);
+        --err-bg: var(--err-bg-d);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-l), var(--bg-d));
+        --surface: light-dark(var(--surface-l), var(--surface-d));
+        --border: light-dark(var(--border-l), var(--border-d));
+        --text: light-dark(var(--text-l), var(--text-d));
+        --muted: light-dark(var(--muted-l), var(--muted-d));
+        --brand: light-dark(var(--brand-l), var(--brand-d));
+        --brand-fg: light-dark(var(--brand-fg-l), var(--brand-fg-d));
+        --ok: light-dark(var(--ok-l), var(--ok-d));
+        --warn: light-dark(var(--warn-l), var(--warn-d));
+        --err: light-dark(var(--err-l), var(--err-d));
+        --err-bg: light-dark(var(--err-bg-l), var(--err-bg-d));
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    main { max-width: 980px; margin: 0 auto; padding: 1rem; }
+    header {
+      display: flex; flex-wrap: wrap; gap: 0.75rem;
+      align-items: center; justify-content: space-between;
+      margin-bottom: 1rem;
+    }
+    h1 { margin: 0; font-size: 1.35rem; }
+    h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
+
+    .bar, .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.9rem 1rem;
+    }
+    .bar {
+      display: flex; flex-wrap: wrap; gap: 0.65rem 1.25rem;
+      align-items: center; justify-content: space-between;
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+    }
+    .meta { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; }
+    .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 0.35rem;
+      padding: 0.15rem 0.55rem; border-radius: 999px;
+      font-size: 0.78rem; font-weight: 600;
+      border: 1px solid var(--border);
+    }
+    .badge.ok { color: var(--ok); border-color: var(--ok); }
+    .badge.warn { color: var(--warn); border-color: var(--warn); }
+    .badge.err { color: var(--err); border-color: var(--err); }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    button {
+      font: inherit; font-size: 0.88rem; font-weight: 500;
+      padding: 0.42rem 0.78rem; border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface); color: var(--text);
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--brand); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: var(--brand); color: var(--brand-fg); border-color: var(--brand); }
+    button.danger { color: var(--err); border-color: var(--err); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      gap: 0.9rem;
+      margin-bottom: 1rem;
+    }
+    .card-head {
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 0.5rem;
+      margin-bottom: 0.5rem;
+    }
+    .card-title { font-weight: 650; font-size: 1.02rem; }
+    .temps {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem;
+      margin: 0.65rem 0; padding: 0.55rem;
+      border: 1px solid var(--border); border-radius: 8px;
+    }
+    .temp-val { font-size: 1.35rem; font-weight: 700; }
+    .slots { font-size: 0.82rem; color: var(--muted); margin: 0.4rem 0 0.7rem; }
+    .override-row {
+      display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center;
+      margin-top: 0.5rem;
+    }
+    .override-row input[type="number"] { width: 4.8rem; }
+
+    .unknown-box { margin-bottom: 1rem; border-color: var(--warn); }
+    .unknown-item {
+      display: flex; flex-wrap: wrap; gap: 0.5rem;
+      align-items: center; justify-content: space-between;
+      padding: 0.45rem 0; border-top: 1px solid var(--border);
+    }
+    .unknown-item:first-of-type { border-top: none; }
+
+    input, textarea {
+      font: inherit; font-size: 0.9rem;
+      padding: 0.4rem 0.55rem; border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg); color: var(--text);
+    }
+    input:user-invalid { border-color: var(--err); background: var(--err-bg); }
+    .error-msg { display: none; color: var(--err); font-size: 0.8rem; margin-top: 0.2rem; }
+    input:user-invalid + .error-msg { display: block; }
+
+    .toast {
+      position: fixed; bottom: 1rem; right: 1rem; z-index: 20;
+      max-width: 24rem; padding: 0.65rem 0.9rem; border-radius: 8px;
+      background: var(--surface); border: 1px solid var(--brand);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+      font-size: 0.88rem;
+    }
+    .toast[hidden] { display: none; }
+    .toast.err { border-color: var(--err); color: var(--err); }
+
+    dialog {
+      max-width: 480px; width: calc(100% - 2rem);
+      border: 1px solid var(--border); border-radius: 12px;
+      background: var(--surface); color: var(--text);
+      padding: 1.1rem 1.2rem;
+    }
+    dialog:modal { overscroll-behavior: contain; }
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.55);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    .field { margin-bottom: 0.8rem; }
+    .field label { display: block; font-size: 0.86rem; font-weight: 600; margin-bottom: 0.2rem; }
+    .field input[type="text"], .field input[type="number"] { width: 100%; }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem; }
+    .slot-row {
+      display: grid; grid-template-columns: 1fr 1fr auto; gap: 0.45rem;
+      align-items: center; margin-bottom: 0.4rem;
+    }
+    .dlg-foot {
+      display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1rem;
+    }
+    details { margin-top: 1rem; }
+    details summary { cursor: pointer; font-weight: 600; font-size: 0.9rem; }
+    textarea.raw { width: 100%; min-height: 180px; margin: 0.6rem 0; font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Zigbee Valve Regulator</h1>
+        <div class="muted" id="subline">Connecting…</div>
+      </div>
+      <div class="actions">
+        <button type="button" class="primary" id="btn-add">+ Add Valve</button>
+        <button type="button" id="btn-pair">Pair (60s)</button>
+        <button type="button" id="btn-sync">Sync C6</button>
+      </div>
+    </header>
+
+    <section class="bar" aria-label="System status and global override">
+      <div class="meta">
+        <span class="badge" id="badge-c6">C6: …</span>
+        <span class="badge" id="badge-time">Clock: …</span>
+        <span class="muted mono" id="zb-info">PAN — · Ch —</span>
+        <span class="muted" id="pair-info"></span>
+      </div>
+      <div class="actions">
+        <span class="muted">All valves:</span>
+        <button type="button" id="btn-all-high">HIGH</button>
+        <button type="button" id="btn-all-low">LOW</button>
+        <button type="button" id="btn-all-auto">Auto</button>
+      </div>
+    </section>
+
+    <section class="card unknown-box" id="unknown-section" hidden>
+      <h2>Discovered Unconfigured Valves</h2>
+      <div id="unknown-list"></div>
+    </section>
+
+    <section aria-label="Configured valves">
+      <div class="grid" id="valve-grid"></div>
+      <p class="muted" id="empty-msg" hidden>No valves configured yet. Click "+ Add Valve" or start Pairing to discover one.</p>
+    </section>
+
+    <details class="card">
+      <summary>Raw config.json (advanced)</summary>
+      <textarea id="raw-json" class="raw mono" aria-label="Raw config JSON"></textarea>
+      <div class="actions">
+        <button type="button" class="primary" id="btn-save-raw">Save Raw JSON</button>
+        <button type="button" id="btn-reload-raw">Reload</button>
+      </div>
+    </details>
+  </main>
+
+  <dialog id="valve-dialog" aria-labelledby="dlg-title">
+    <h1 id="dlg-title" style="font-size:1.15rem;margin-bottom:0.8rem;">Edit Valve</h1>
+    <form id="valve-form">
+      <div class="field">
+        <label for="f-name">Name</label>
+        <input id="f-name" type="text" maxlength="31" required autofocus>
+        <div class="error-msg">Error: Enter a name (1–31 characters).</div>
+      </div>
+      <div class="field">
+        <label for="f-ieee">IEEE Address (16 hex chars or -1 if unknown)</label>
+        <input id="f-ieee" type="text" class="mono" pattern="(-1|(0x)?[0-9a-fA-F:]{16,23})" required>
+        <div class="error-msg">Error: Enter a 16-digit hex IEEE address (e.g. 00124b002a123456) or -1.</div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="f-high">High Temp (°C)</label>
+          <input id="f-high" type="number" min="5" max="35" step="0.5" required>
+          <div class="error-msg">Error: 5.0–35.0 °C.</div>
+        </div>
+        <div class="field">
+          <label for="f-low">Low Temp (°C)</label>
+          <input id="f-low" type="number" min="5" max="35" step="0.5" required>
+          <div class="error-msg">Error: 5.0–35.0 °C.</div>
+        </div>
+      </div>
+      <div class="field">
+        <label><input id="f-enabled" type="checkbox"> Enabled (actively control this valve)</label>
+      </div>
+      <div class="field">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
+          <label style="margin:0;">High-Temperature Schedule Slots (max 8)</label>
+          <button type="button" id="btn-add-slot">+ Slot</button>
+        </div>
+        <div id="slot-list"></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" id="btn-dlg-cancel">Cancel</button>
+        <button type="submit" class="primary">Save &amp; Sync</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script>
+    const state = { config: { devices: [] }, status: null, editIndex: -1 };
+    let toastTimer = null;
+
+    const $ = (id) => document.getElementById(id);
+    const fmtC = (centi) => (centi === null || centi === undefined) ? '—' : (centi / 100).toFixed(1) + ' °C';
+
+    function showToast(msg, isErr = false) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.classList.toggle('err', isErr);
+      el.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.hidden = true; }, 4000);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.err || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function loadConfig() {
+      const cfg = await api('/api/config');
+      state.config = Array.isArray(cfg.devices) ? cfg : { devices: [] };
+      $('raw-json').value = JSON.stringify(state.config, null, 2);
+      render();
+    }
+
+    async function loadStatus() {
+      try {
+        state.status = await api('/api/status');
+        render();
+      } catch (e) {
+        $('subline').textContent = 'Connection error: ' + e.message;
+      }
+    }
+
+    async function saveConfig(newCfg) {
+      const body = JSON.stringify(newCfg);
+      const res = await api('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body
+      });
+      state.config = newCfg;
+      $('raw-json').value = JSON.stringify(state.config, null, 2);
+      if (res.c6_synced) {
+        showToast('Configuration saved and synced to C6.');
+      } else {
+        showToast('Saved on C3, but C6 sync pending (' + (res.warning || 'offline') + ').', true);
+      }
+      await loadStatus();
+    }
+
+    async function sendOverride(payload) {
+      try {
+        await api('/api/override', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        showToast('Override applied.');
+        await loadStatus();
+      } catch (e) {
+        showToast('Override failed: ' + e.message, true);
+      }
+    }
+
+    function render() {
+      const st = state.status;
+      const c3 = st?.c3;
+      const c6 = st?.c6;
+
+      if (c3) {
+        $('subline').textContent = `C3 ${c3.ip} · Wi-Fi ${c3.rssi} dBm` + (c3.time ? ` · ${c3.time}` : '');
+        const bC6 = $('badge-c6');
+        bC6.textContent = c3.c6_online ? `C6: Online (${c3.c6_age_s}s)` : 'C6: Offline';
+        bC6.className = 'badge ' + (c3.c6_online ? 'ok' : 'err');
+
+        const bTime = $('badge-time');
+        const tOk = Boolean(c3.time_valid && (!c6 || c6.time_valid));
+        bTime.textContent = tOk ? 'Clock: Synced' : 'Clock: Unsynced';
+        bTime.className = 'badge ' + (tOk ? 'ok' : 'warn');
+      }
+
+      if (c6) {
+        $('zb-info').textContent = `PAN ${c6.pan_id || '—'} · Ch ${c6.channel || '—'}`;
+        const pairBtn = $('btn-pair');
+        if (c6.permit_join_rem > 0) {
+          $('pair-info').textContent = `Pairing open (${c6.permit_join_rem}s)`;
+          pairBtn.textContent = 'Close Pairing';
+        } else {
+          $('pair-info').textContent = '';
+          pairBtn.textContent = 'Pair (60s)';
+        }
+      }
+
+      // Unknown discovered devices
+      const unkList = $('unknown-list');
+      const unknowns = c6?.unknown || [];
+      $('unknown-section').hidden = unknowns.length === 0;
+      unkList.replaceChildren();
+      for (const u of unknowns) {
+        const row = document.createElement('div');
+        row.className = 'unknown-item';
+        const info = document.createElement('span');
+        info.className = 'mono';
+        info.textContent = `${u.ieee} (${u.short_addr}, seen ${u.age_s}s ago)`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'primary';
+        btn.textContent = 'Add to Config';
+        btn.addEventListener('click', () => openValveDialog(-1, u.ieee));
+        row.append(info, btn);
+        unkList.append(row);
+      }
+
+      // Configured valve cards
+      const grid = $('valve-grid');
+      const devs = state.config.devices || [];
+      $('empty-msg').hidden = devs.length > 0;
+      grid.replaceChildren();
+
+      const liveByIeee = new Map();
+      for (const d of (c6?.devices || [])) {
+        if (d.ieee && d.ieee !== '-1') liveByIeee.set(d.ieee.toLowerCase(), d);
+      }
+
+      devs.forEach((dev, idx) => {
+        const ieeeKey = (dev.ieee || '').replace(/^0x/i, '').replace(/:/g, '').toLowerCase();
+        const live = liveByIeee.get(ieeeKey) || c6?.devices?.[idx] || null;
+
+        const card = document.createElement('article');
+        card.className = 'card';
+
+        const head = document.createElement('div');
+        head.className = 'card-head';
+        const titleWrap = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'card-title';
+        title.textContent = dev.name || '(Unnamed)';
+        const ieeeEl = document.createElement('div');
+        ieeeEl.className = 'muted mono';
+        ieeeEl.textContent = dev.ieee || '-1';
+        titleWrap.append(title, ieeeEl);
+
+        const badges = document.createElement('div');
+        badges.className = 'actions';
+        const connB = document.createElement('span');
+        connB.className = 'badge ' + (live?.connected ? 'ok' : 'warn');
+        connB.textContent = live?.connected ? `Connected (${live.short_addr})` : 'Waiting';
+        badges.append(connB);
+        if (!dev.enabled) {
+          const disB = document.createElement('span');
+          disB.className = 'badge';
+          disB.textContent = 'Disabled';
+          badges.append(disB);
+        }
+        if (live?.forced) {
+          const fB = document.createElement('span');
+          fB.className = 'badge warn';
+          fB.textContent = 'Forced ' + fmtC(live.forced);
+          badges.append(fB);
+        }
+        head.append(titleWrap, badges);
+
+        const temps = document.createElement('div');
+        temps.className = 'temps';
+        const t1 = document.createElement('div');
+        t1.innerHTML = '<div class="muted">Room Temp</div>';
+        const t1v = document.createElement('div');
+        t1v.className = 'temp-val';
+        t1v.textContent = fmtC(live?.local_temp);
+        t1.append(t1v);
+
+        const t2 = document.createElement('div');
+        t2.innerHTML = '<div class="muted">Target</div>';
+        const t2v = document.createElement('div');
+        t2v.className = 'temp-val';
+        t2v.textContent = fmtC(live?.target);
+        t2.append(t2v);
+        temps.append(t1, t2);
+
+        const cfg = dev.config || {};
+        const slots = (cfg.schedule || []).map((s) => `${s.start}–${s.end}`).join(', ') || 'none';
+        const slotsEl = document.createElement('div');
+        slotsEl.className = 'slots';
+        slotsEl.textContent = `High ${fmtC(cfg.temp_high ?? 2100)} / Low ${fmtC(cfg.temp_low ?? 1600)} · Slots: ${slots}`;
+
+        const ovRow = document.createElement('div');
+        ovRow.className = 'override-row';
+        const canCtrl = Boolean(ieeeKey && ieeeKey !== '-1' && dev.enabled);
+        for (const [label, mode] of [['Auto', 'auto'], ['High', 'high'], ['Low', 'low']]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          b.disabled = !canCtrl;
+          b.addEventListener('click', () => sendOverride({ ieee: ieeeKey, mode }));
+          ovRow.append(b);
+        }
+        const customIn = document.createElement('input');
+        customIn.type = 'number';
+        customIn.min = '5'; customIn.max = '35'; customIn.step = '0.5';
+        customIn.placeholder = '°C';
+        customIn.setAttribute('aria-label', `Custom temperature for ${dev.name || 'valve'}`);
+        customIn.disabled = !canCtrl;
+        const setBtn = document.createElement('button');
+        setBtn.type = 'button';
+        setBtn.textContent = 'Set';
+        setBtn.disabled = !canCtrl;
+        setBtn.addEventListener('click', () => {
+          const val = parseFloat(customIn.value);
+          if (Number.isNaN(val) || val < 5 || val > 35) {
+            showToast('Enter a temperature between 5.0 and 35.0 °C.', true);
+            return;
+          }
+          sendOverride({ ieee: ieeeKey, mode: 'temp', temp: Math.round(val * 100) });
+        });
+        ovRow.append(customIn, setBtn);
+
+        const foot = document.createElement('div');
+        foot.className = 'actions';
+        foot.style.marginTop = '0.7rem';
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.textContent = 'Edit';
+        editBtn.addEventListener('click', () => openValveDialog(idx));
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'danger';
+        delBtn.textContent = 'Remove';
+        delBtn.addEventListener('click', async () => {
+          if (!confirm(`Remove "${dev.name}" from configuration?`)) return;
+          const next = structuredClone(state.config);
+          next.devices.splice(idx, 1);
+          try { await saveConfig(next); } catch (e) { showToast(e.message, true); }
+        });
+        foot.append(editBtn, delBtn);
+
+        card.append(head, temps, slotsEl, ovRow, foot);
+        grid.append(card);
+      });
+    }
+
+    // ── Valve editor dialog ────────────────────────────────────────────────
+    function addSlotRow(start = '07:00', end = '09:00') {
+      const list = $('slot-list');
+      if (list.children.length >= 8) {
+        showToast('Maximum 8 schedule slots per valve.', true);
+        return;
+      }
+      const row = document.createElement('div');
+      row.className = 'slot-row';
+      const sIn = document.createElement('input');
+      sIn.type = 'time'; sIn.value = start; sIn.required = true;
+      sIn.setAttribute('aria-label', 'Slot start time');
+      const eIn = document.createElement('input');
+      eIn.type = 'time'; eIn.value = end; eIn.required = true;
+      eIn.setAttribute('aria-label', 'Slot end time');
+      const rm = document.createElement('button');
+      rm.type = 'button'; rm.textContent = '×'; rm.setAttribute('aria-label', 'Remove slot');
+      rm.addEventListener('click', () => row.remove());
+      row.append(sIn, eIn, rm);
+      list.append(row);
+    }
+
+    function openValveDialog(index, prefillIeee = '') {
+      if (index < 0 && (state.config.devices?.length || 0) >= 8) {
+        showToast('Maximum 8 valves supported.', true);
+        return;
+      }
+      state.editIndex = index;
+      const dev = index >= 0 ? state.config.devices[index] : null;
+      $('dlg-title').textContent = dev ? 'Edit Valve' : 'Add Valve';
+      $('f-name').value = dev?.name || '';
+      $('f-ieee').value = dev?.ieee || prefillIeee || '-1';
+      $('f-high').value = ((dev?.config?.temp_high ?? 2100) / 100).toFixed(1);
+      $('f-low').value = ((dev?.config?.temp_low ?? 1600) / 100).toFixed(1);
+      $('f-enabled').checked = dev ? Boolean(dev.enabled) : true;
+      const list = $('slot-list');
+      list.replaceChildren();
+      for (const s of (dev?.config?.schedule || [{ start: '07:00', end: '09:00' }, { start: '18:00', end: '22:00' }])) {
+        addSlotRow(s.start, s.end);
+      }
+      $('valve-dialog').showModal();
+    }
+
+    $('btn-add').addEventListener('click', () => openValveDialog(-1));
+    $('btn-add-slot').addEventListener('click', () => addSlotRow());
+    $('btn-dlg-cancel').addEventListener('click', () => $('valve-dialog').close('cancel'));
+    $('valve-dialog').addEventListener('close', () => { $('valve-dialog').returnValue = ''; });
+
+    $('valve-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!e.target.reportValidity()) return;
+      const slots = [];
+      for (const row of $('slot-list').children) {
+        const inputs = row.querySelectorAll('input[type="time"]');
+        if (inputs.length === 2 && inputs[0].value && inputs[1].value) {
+          slots.push({ start: inputs[0].value.slice(0, 5), end: inputs[1].value.slice(0, 5) });
+        }
+      }
+      const entry = {
+        name: $('f-name').value.trim(),
+        ieee: $('f-ieee').value.trim(),
+        enabled: $('f-enabled').checked,
+        config: {
+          temp_high: Math.round(parseFloat($('f-high').value) * 100),
+          temp_low: Math.round(parseFloat($('f-low').value) * 100),
+          schedule: slots
+        }
+      };
+      const next = structuredClone(state.config);
+      if (!Array.isArray(next.devices)) next.devices = [];
+      if (state.editIndex >= 0) next.devices[state.editIndex] = entry;
+      else next.devices.push(entry);
+
+      try {
+        await saveConfig(next);
+        $('valve-dialog').close('saved');
+      } catch (err) {
+        showToast('Save failed: ' + err.message, true);
+      }
+    });
+
+    // ── Header / bar controls ──────────────────────────────────────────────
+    $('btn-pair').addEventListener('click', async () => {
+      const open = (state.status?.c6?.permit_join_rem || 0) > 0;
+      const seconds = open ? 0 : 60;
+      try {
+        await api('/api/permit_join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ seconds })
+        });
+        showToast(seconds ? 'Pairing opened for 60 seconds.' : 'Pairing closed.');
+        await loadStatus();
+      } catch (e) {
+        showToast('Pairing command failed: ' + e.message, true);
+      }
+    });
+
+    $('btn-sync').addEventListener('click', async () => {
+      try {
+        await api('/api/sync', { method: 'POST' });
+        showToast('Sync triggered.');
+        setTimeout(loadStatus, 1000);
+      } catch (e) {
+        showToast('Sync failed: ' + e.message, true);
+      }
+    });
+
+    $('btn-all-high').addEventListener('click', () => sendOverride({ ieee: 'all', mode: 'high' }));
+    $('btn-all-low').addEventListener('click', () => sendOverride({ ieee: 'all', mode: 'low' }));
+    $('btn-all-auto').addEventListener('click', () => sendOverride({ ieee: 'all', mode: 'auto' }));
+
+    $('btn-reload-raw').addEventListener('click', () => loadConfig().catch((e) => showToast(e.message, true)));
+    $('btn-save-raw').addEventListener('click', async () => {
+      try {
+        const parsed = JSON.parse($('raw-json').value);
+        await saveConfig(parsed);
+      } catch (e) {
+        showToast('Invalid JSON: ' + e.message, true);
+      }
+    });
+
+    loadConfig().catch((e) => showToast('Failed to load config: ' + e.message, true));
+    loadStatus();
+    setInterval(loadStatus, 5000);
+  </script>
+</body>
+</html>
