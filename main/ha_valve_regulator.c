@@ -34,7 +34,12 @@ static app_config_t s_app_cfg;
 
 // WiFi EventGroup Bits
 #define WIFI_CONNECTED_BIT BIT0
+#define WIFI_DISCONNECTED_BIT BIT1
+#define WIFI_STARTED_BIT BIT2
 static EventGroupHandle_t s_wifi_event_group;
+static esp_event_handler_instance_t s_wifi_evt_instance = NULL;
+static esp_event_handler_instance_t s_ip_evt_instance = NULL;
+static volatile bool s_wifi_auto_reconnect = false;
 #else
 #include "uart_bridge.h"
 
@@ -1080,35 +1085,113 @@ static void zb_buttons_handler(switch_func_pair_t *button_func_pair) {
 
 #if CONFIG_VALVE_MODE_STANDALONE
 // 4. WIFI (Standalone mode only)
+static const wifi_country_t s_wifi_country = {
+    .cc = "EU",
+    .schan = 1,
+    .nchan = 13,
+    .policy = WIFI_COUNTRY_POLICY_MANUAL,
+};
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data) {
+    (void)arg;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        ESP_LOGI(TAG, "=> WiFi STA started, connecting...");
-        esp_wifi_connect();
+        xEventGroupSetBits(s_wifi_event_group, WIFI_STARTED_BIT);
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *event = (wifi_event_sta_disconnected_t *)event_data;
-        ESP_LOGW(TAG, "=> WiFi disconnected (reason: %d), retrying...", event->reason);
+        ESP_LOGW(TAG, "=> WiFi disconnected (reason: %d)", event->reason);
         xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-        esp_wifi_connect();
+        xEventGroupSetBits(s_wifi_event_group, WIFI_DISCONNECTED_BIT);
+        if (s_wifi_auto_reconnect) {
+            esp_wifi_connect();
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "=> WiFi Connected! IP: " IPSTR, IP2STR(&event->ip_info.ip));
-        // Signal that IP is ready
+        wifi_ap_record_t ap_info;
+        int8_t tx_power = 0;
+        esp_wifi_get_max_tx_power(&tx_power);
+        if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+            ESP_LOGI(TAG, "=> WiFi Connected! IP: " IPSTR " (ch=%u, rssi=%d dBm, max_tx=%.2f dBm)",
+                     IP2STR(&event->ip_info.ip), (unsigned int)ap_info.primary,
+                     (int)ap_info.rssi, tx_power / 4.0);
+        } else {
+            ESP_LOGI(TAG, "=> WiFi Connected! IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        }
+        xEventGroupClearBits(s_wifi_event_group, WIFI_DISCONNECTED_BIT);
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     }
 }
 
-static void wifi_init_sta(const app_config_t *app_cfg) {
+static void wifi_log_diagnostic_scan(const char *target_ssid) {
+    wifi_scan_config_t scan_cfg = {
+        .show_hidden = true,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+    };
+    esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "=> Diagnostic scan failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    uint16_t ap_num = 0;
+    esp_wifi_scan_get_ap_num(&ap_num);
+    if (ap_num == 0) {
+        ESP_LOGW(TAG, "=> Diagnostic scan found 0 APs (check antenna/power/RF)");
+        return;
+    }
+
+    uint16_t fetch = ap_num > 12 ? 12 : ap_num;
+    wifi_ap_record_t *recs = (wifi_ap_record_t *)calloc(fetch, sizeof(wifi_ap_record_t));
+    if (!recs) return;
+
+    if (esp_wifi_scan_get_ap_records(&fetch, recs) == ESP_OK) {
+        bool target_seen = false;
+        ESP_LOGI(TAG, "=> Diagnostic scan found %u AP(s) (showing %u):",
+                 (unsigned int)ap_num, (unsigned int)fetch);
+        for (uint16_t i = 0; i < fetch; i++) {
+            bool match = (strncmp((const char *)recs[i].ssid, target_ssid, 32) == 0);
+            if (match) target_seen = true;
+            ESP_LOGI(TAG, "   [%s] ch=%u rssi=%d auth=%d%s",
+                     (const char *)recs[i].ssid,
+                     (unsigned int)recs[i].primary,
+                     (int)recs[i].rssi,
+                     (int)recs[i].authmode,
+                     match ? " <-- TARGET" : "");
+        }
+        if (!target_seen) {
+            ESP_LOGW(TAG, "=> Target SSID '%s' not seen in scan", target_ssid);
+        }
+    }
+    free(recs);
+}
+
+static bool wifi_start_and_wait(void) {
+    xEventGroupClearBits(s_wifi_event_group, WIFI_STARTED_BIT | WIFI_CONNECTED_BIT | WIFI_DISCONNECTED_BIT);
+    ESP_ERROR_CHECK(esp_wifi_start());
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_STARTED_BIT,
+                                           pdFALSE, pdTRUE, pdMS_TO_TICKS(5000));
+    if (!(bits & WIFI_STARTED_BIT)) {
+        ESP_LOGW(TAG, "=> Timed out waiting for WIFI_EVENT_STA_START");
+        return false;
+    }
+    ESP_ERROR_CHECK(esp_wifi_set_country(&s_wifi_country));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    return true;
+}
+
+static bool wifi_init_and_connect_sta(const app_config_t *app_cfg) {
     s_wifi_event_group = xEventGroupCreate();
+    configASSERT(s_wifi_event_group != NULL);
+    s_wifi_auto_reconnect = false;
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
+        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &s_wifi_evt_instance));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
+        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, &s_ip_evt_instance));
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -1119,9 +1202,13 @@ static void wifi_init_sta(const app_config_t *app_cfg) {
     wifi_config_t wifi_config = {
         .sta = {
             .threshold.rssi = -127,
-            .scan_method = WIFI_FAST_SCAN,
+            .scan_method = WIFI_ALL_CHANNEL_SCAN,
             .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
             .threshold.authmode = WIFI_AUTH_OPEN,
+            .pmf_cfg = {
+                .capable = true,
+                .required = false,
+            },
         },
     };
     memcpy(wifi_config.sta.ssid, app_cfg->wifi_ssid,
@@ -1130,8 +1217,80 @@ static void wifi_init_sta(const app_config_t *app_cfg) {
            strnlen(app_cfg->wifi_pass, sizeof(wifi_config.sta.password)));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_country(&s_wifi_country));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_start());
+
+    if (!wifi_start_and_wait()) return false;
+
+    // Step across TX power levels (0.25 dBm units) so SuperMini ceramic-antenna boards
+    // recover from RF self-interference/LDO droop at high TX power while distant boards
+    // still get a higher-power fallback.
+    const int8_t tx_steps[] = {
+        CONFIG_VALVE_WIFI_MAX_TX_POWER,
+        40,
+        34,
+        40,
+        68,
+        34,
+    };
+    const int num_attempts = (int)(sizeof(tx_steps) / sizeof(tx_steps[0]));
+
+    for (int attempt = 0; attempt < num_attempts; attempt++) {
+        if (attempt == 3) {
+            ESP_LOGW(TAG, "=> Resetting Wi-Fi radio stack after %d failed attempts...", attempt);
+            esp_wifi_stop();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            if (!wifi_start_and_wait()) return false;
+            esp_wifi_set_max_tx_power(tx_steps[attempt]);
+            wifi_log_diagnostic_scan(app_cfg->wifi_ssid);
+        }
+
+        esp_wifi_set_max_tx_power(tx_steps[attempt]);
+        xEventGroupClearBits(s_wifi_event_group, WIFI_DISCONNECTED_BIT);
+
+        ESP_LOGI(TAG, "=> WiFi connect attempt %d/%d (max_tx=%.2f dBm)...",
+                 attempt + 1, num_attempts, tx_steps[attempt] / 4.0);
+        esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "=> esp_wifi_connect failed: %s", esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
+                                               WIFI_CONNECTED_BIT | WIFI_DISCONNECTED_BIT,
+                                               pdFALSE, pdFALSE,
+                                               pdMS_TO_TICKS(10000));
+        if (bits & WIFI_CONNECTED_BIT) {
+            s_wifi_auto_reconnect = true;
+            return true;
+        }
+
+        if (!(bits & WIFI_DISCONNECTED_BIT)) {
+            ESP_LOGW(TAG, "=> WiFi connect attempt %d timed out", attempt + 1);
+            esp_wifi_disconnect();
+        }
+        if (attempt + 1 < num_attempts) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+
+    return false;
+}
+
+static void wifi_shutdown_sta(void) {
+    s_wifi_auto_reconnect = false;
+    esp_wifi_disconnect();
+    esp_wifi_stop();
+    if (s_wifi_evt_instance) {
+        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, s_wifi_evt_instance);
+        s_wifi_evt_instance = NULL;
+    }
+    if (s_ip_evt_instance) {
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, s_ip_evt_instance);
+        s_ip_evt_instance = NULL;
+    }
+    esp_wifi_deinit();
 }
 #endif // CONFIG_VALVE_MODE_STANDALONE
 
@@ -1217,78 +1376,72 @@ void app_main(void) {
     } else {
         // PHASE 2: WiFi
         ESP_LOGI(TAG, "[2/6] Starting WiFi...");
-        wifi_init_sta(&s_app_cfg);
+        bool wifi_ok = wifi_init_and_connect_sta(&s_app_cfg);
 
-        // Wait for IP via EventGroup (max 20s)
-        ESP_LOGI(TAG, "   Waiting for IP...");
-        EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-                                               WIFI_CONNECTED_BIT,
-                                               pdFALSE, pdTRUE,
-                                               pdMS_TO_TICKS(20000));
-        if (bits & WIFI_CONNECTED_BIT) {
+        if (wifi_ok) {
             ESP_LOGI(TAG, "   IP obtained. Waiting 1s for DNS...");
             vTaskDelay(pdMS_TO_TICKS(1000)); // allow DNS to stabilize
-        } else {
-            ESP_LOGW(TAG, "   WiFi timeout! Proceeding anyway...");
-        }
 
-        // PHASE 3: SNTP (sync time first so TLS certificate validity checks work)
-        ESP_LOGI(TAG, "[3/6] SNTP Synchronization...");
-        esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-        esp_sntp_setservername(0, CONFIG_VALVE_NTP_SERVER);
-        esp_sntp_init();
+            // PHASE 3: SNTP (sync time first so TLS certificate validity checks work)
+            ESP_LOGI(TAG, "[3/6] SNTP Synchronization...");
+            esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+            esp_sntp_setservername(0, CONFIG_VALVE_NTP_SERVER);
+            esp_sntp_init();
 
-        struct tm timeinfo;
-        int retry = 0;
-        while (retry++ < 30) {
-            if (current_time_valid(&timeinfo)) break;
-            ESP_LOGI(TAG, "   Waiting for SNTP... (%d/30)", retry);
-            vTaskDelay(1000 / portTICK_PERIOD_MS);
-        }
-        setenv("TZ", CONFIG_VALVE_TIMEZONE, 1);
-        tzset();
-        time_ok = current_time_valid(&timeinfo);
-        char tbuf[32];
-        strftime(tbuf, sizeof(tbuf), "%d/%m/%Y %H:%M:%S", &timeinfo);
-        if (time_ok) {
-            ESP_LOGI(TAG, "=> TIME SYNCHRONIZED: %s", tbuf);
-            blink_led(1, 1000, 0); // 1s blink for time sync
-        } else {
-            ESP_LOGW(TAG, "=> SNTP failed. Time: %s", tbuf);
-        }
-
-        // PHASE 4: Download JSON config (HTTPS validated against the CA bundle)
-        int loaded_devices = 0;
-        if (!s_app_cfg.has_base_url) {
-            ESP_LOGW(TAG, "[4/6] BASE_URL not configured! Skipping JSON download.");
-        } else {
-            char config_url[APP_CFG_URL_MAX + 32];
-            snprintf(config_url, sizeof(config_url), "%s/raw/branch/main/config.json",
-                     s_app_cfg.base_url);
-            ESP_LOGI(TAG, "[4/6] Downloading JSON config from: %s", config_url);
-            cfg_ok = config_load_from_url(config_url);
-            if (cfg_ok) {
-                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-                s_has_config = true;
-                loaded_devices = g_device_count;
-                xSemaphoreGive(s_state_mutex);
-                ESP_LOGI(TAG, "=> Loaded %d devices from JSON (%s)", loaded_devices, config_url);
-            } else {
-                ESP_LOGW(TAG, "=> JSON download failed (%s)! Continuing without config.", config_url);
+            struct tm timeinfo;
+            int retry = 0;
+            while (retry++ < 30) {
+                if (current_time_valid(&timeinfo)) break;
+                ESP_LOGI(TAG, "   Waiting for SNTP... (%d/30)", retry);
+                vTaskDelay(1000 / portTICK_PERIOD_MS);
             }
-        }
+            setenv("TZ", CONFIG_VALVE_TIMEZONE, 1);
+            tzset();
+            time_ok = current_time_valid(&timeinfo);
+            char tbuf[32];
+            strftime(tbuf, sizeof(tbuf), "%d/%m/%Y %H:%M:%S", &timeinfo);
+            if (time_ok) {
+                ESP_LOGI(TAG, "=> TIME SYNCHRONIZED: %s", tbuf);
+                blink_led(1, 1000, 0); // 1s blink for time sync
+            } else {
+                ESP_LOGW(TAG, "=> SNTP failed. Time: %s", tbuf);
+            }
 
-        // Visual feedback: blink X times (X = devices found in config)
-        if ((bits & WIFI_CONNECTED_BIT) && cfg_ok) {
-            ESP_LOGI(TAG, "=> WiFi & Config OK: Blinking %d times...", loaded_devices);
-            blink_led(loaded_devices, 150, 150);
+            // PHASE 4: Download JSON config (HTTPS validated against the CA bundle)
+            int loaded_devices = 0;
+            if (!s_app_cfg.has_base_url) {
+                ESP_LOGW(TAG, "[4/6] BASE_URL not configured! Skipping JSON download.");
+            } else {
+                char config_url[APP_CFG_URL_MAX + 32];
+                snprintf(config_url, sizeof(config_url), "%s/raw/branch/main/config.json",
+                         s_app_cfg.base_url);
+                ESP_LOGI(TAG, "[4/6] Downloading JSON config from: %s", config_url);
+                cfg_ok = config_load_from_url(config_url);
+                if (cfg_ok) {
+                    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                    s_has_config = true;
+                    loaded_devices = g_device_count;
+                    xSemaphoreGive(s_state_mutex);
+                    ESP_LOGI(TAG, "=> Loaded %d devices from JSON (%s)", loaded_devices, config_url);
+                } else {
+                    ESP_LOGW(TAG, "=> JSON download failed (%s)! Continuing without config.", config_url);
+                }
+            }
+
+            // Visual feedback: blink X times (X = devices found in config)
+            if (cfg_ok) {
+                ESP_LOGI(TAG, "=> WiFi & Config OK: Blinking %d times...", loaded_devices);
+                blink_led(loaded_devices, 150, 150);
+            }
+
+            esp_sntp_stop();
+        } else {
+            ESP_LOGW(TAG, "   WiFi failed after all attempts! Skipping SNTP & config download.");
         }
 
         // PHASE 5: Turn off WiFi completely (free radio for Zigbee)
         ESP_LOGI(TAG, "[5/6] Turning off WiFi (free radio for Zigbee)...");
-        esp_sntp_stop();
-        esp_wifi_stop();
-        esp_wifi_deinit();
+        wifi_shutdown_sta();
     }
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);

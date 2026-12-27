@@ -54,4 +54,14 @@ menu "Valve Companion (ESP32-C3) Configuration"
         help
             How often the C3 re-sends its NTP wall clock to the C6 to prevent RTC drift.
 
+    config COMPANION_WIFI_MAX_TX_POWER
+        int "Initial Wi-Fi max TX power (0.25 dBm units)"
+        default 52
+        range 8 80
+        help
+            Initial Wi-Fi TX power cap in 0.25 dBm steps (e.g. 52 = 13 dBm, 40 = 10 dBm,
+            34 = 8.5 dBm, 80 = 20 dBm). Compact ceramic-antenna boards (such as ESP32-C3
+            SuperMini) often fail to find the AP (reason 201) at 20 dBm due to RF coupling
+            or 3.3 V rail droop; the firmware also steps TX power automatically on retries.
+
 endmenu
