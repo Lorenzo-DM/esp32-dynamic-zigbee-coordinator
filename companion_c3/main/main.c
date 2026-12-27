@@ -29,12 +29,14 @@ static app_config_t s_app_cfg;
 #define WIFI_STARTED_BIT BIT2
 
 static EventGroupHandle_t s_wifi_event_group;
-static const wifi_country_t s_wifi_country = {
-    .cc = "EU",
-    .schan = 1,
-    .nchan = 13,
-    .policy = WIFI_COUNTRY_POLICY_MANUAL,
-};
+
+static void wifi_apply_country_code(void) {
+    esp_err_t err = esp_wifi_set_country_code(CONFIG_COMPANION_WIFI_COUNTRY_CODE, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to set Wi-Fi country code '%s': %s",
+                 CONFIG_COMPANION_WIFI_COUNTRY_CODE, esp_err_to_name(err));
+    }
+}
 
 static void sntp_sync_cb(struct timeval *tv) {
     (void)tv;
@@ -126,7 +128,7 @@ static bool wifi_start_and_wait(void) {
         ESP_LOGW(TAG, "Timed out waiting for WIFI_EVENT_STA_START");
         return false;
     }
-    ESP_ERROR_CHECK(esp_wifi_set_country(&s_wifi_country));
+    wifi_apply_country_code();
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     return true;
 }
@@ -234,7 +236,7 @@ static void wifi_init_sta(const app_config_t *app_cfg) {
            strnlen(app_cfg->wifi_pass, sizeof(wifi_cfg.sta.password)));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_country(&s_wifi_country));
+    wifi_apply_country_code();
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
 
     configASSERT(xTaskCreate(wifi_connect_task, "wifi_mgr", 4096, NULL, 3, NULL) == pdPASS);

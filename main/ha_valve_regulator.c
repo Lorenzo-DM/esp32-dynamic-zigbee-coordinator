@@ -1085,12 +1085,13 @@ static void zb_buttons_handler(switch_func_pair_t *button_func_pair) {
 
 #if CONFIG_VALVE_MODE_STANDALONE
 // 4. WIFI (Standalone mode only)
-static const wifi_country_t s_wifi_country = {
-    .cc = "EU",
-    .schan = 1,
-    .nchan = 13,
-    .policy = WIFI_COUNTRY_POLICY_MANUAL,
-};
+static void wifi_apply_country_code(void) {
+    esp_err_t err = esp_wifi_set_country_code(CONFIG_VALVE_WIFI_COUNTRY_CODE, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "=> Failed to set WiFi country code '%s': %s",
+                 CONFIG_VALVE_WIFI_COUNTRY_CODE, esp_err_to_name(err));
+    }
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data) {
@@ -1174,7 +1175,7 @@ static bool wifi_start_and_wait(void) {
         ESP_LOGW(TAG, "=> Timed out waiting for WIFI_EVENT_STA_START");
         return false;
     }
-    ESP_ERROR_CHECK(esp_wifi_set_country(&s_wifi_country));
+    wifi_apply_country_code();
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     return true;
 }
@@ -1217,7 +1218,7 @@ static bool wifi_init_and_connect_sta(const app_config_t *app_cfg) {
            strnlen(app_cfg->wifi_pass, sizeof(wifi_config.sta.password)));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_country(&s_wifi_country));
+    wifi_apply_country_code();
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
 
     if (!wifi_start_and_wait()) return false;
